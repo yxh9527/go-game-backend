@@ -69,7 +69,7 @@ func CheckPermissions() gin.HandlerFunc {
 			str := AesDecrypt(AesKey, AesIV, token)
 			loginInfo := &LoginInfo{}
 			jsoniter.UnmarshalFromString(str, loginInfo)
-			if loginInfo.Id <= 0 || !UrlPloys().CheckPloy(c.Request.URL.Path, int(loginInfo.UserType)) {
+			if loginInfo.Id <= 0 || !UrlPloys().CheckPloy(c.FullPath(), int(loginInfo.UserType)) {
 				c.String(http.StatusForbidden, "没有权限！")
 				c.Abort()
 				return
@@ -185,5 +185,6 @@ func NewRouter() *gin.Engine {
 	Register(g, "post", "/api/auth/v2/game/getControlCoefficientData", v2.GetControlCoefficientData, []ACCOUNT_TYPE{M})
 	Register(g, "post", "/api/auth/v2/game/saveControlCoefficientData", v2.SaveControlCoefficientData, []ACCOUNT_TYPE{M})
 	Register(g, "post", "/api/auth/v2/game/syncAllPool", v2.SyncAllPool, []ACCOUNT_TYPE{M})
+	registerMatchManagement(engine)
 	return engine
 }

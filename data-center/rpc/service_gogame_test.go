@@ -52,11 +52,15 @@ func (f *gogameRepositoryFixture) WithGogameMatch(ctx context.Context, id int64,
 }
 func gogameRPCFixture(t *testing.T) (services.GogameStorageServiceClient, *gogameRepositoryFixture) {
 	t.Helper()
-	t.Setenv("GOGAME_DATA_CENTER_TOKEN", "test-storage-token")
+	return gogameRPCFixtureWithToken(t, "test-storage-token")
+}
+
+func gogameRPCFixtureWithToken(t *testing.T, token string) (services.GogameStorageServiceClient, *gogameRepositoryFixture) {
+	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
 	repo := &gogameRepositoryFixture{}
-	services.RegisterGogameStorageServiceServer(server, newGogameStorageService(repo))
+	services.RegisterGogameStorageServiceServer(server, newGogameStorageService(repo, token))
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	connection, err := grpc.NewClient("passthrough:///storage-test", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -79,8 +83,12 @@ func TestGogameRPCRequiresConfiguredServiceCredential(t *testing.T) {
 	if err != nil || reply.Phase != "result" {
 		t.Fatal(reply, err)
 	}
-	t.Setenv("GOGAME_DATA_CENTER_TOKEN", "")
-	if _, err := client.Call(gogameRPCContext(), &services.GogameStorageRequest{Operation: "listRooms", Payload: "{}"}); status.Code(err) != codes.Unavailable {
+	wrong := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("x-gogame-storage-token", "wrong-token"))
+	if _, err := client.Call(wrong, &services.GogameStorageRequest{Operation: "listRooms", Payload: "{}"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatal(err)
+	}
+	empty, _ := gogameRPCFixtureWithToken(t, "")
+	if _, err := empty.Call(gogameRPCContext(), &services.GogameStorageRequest{Operation: "listRooms", Payload: "{}"}); status.Code(err) != codes.Unavailable {
 		t.Fatal(err)
 	}
 }

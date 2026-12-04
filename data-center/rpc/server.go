@@ -15,16 +15,18 @@ import (
 )
 
 type Server struct {
-	address string // grpc服务自身的地址
-	port    int    // grpc服务监听的端口
-	handler *DataCenterService
+	address            string // grpc服务自身的地址
+	port               int    // grpc服务监听的端口
+	handler            *DataCenterService
+	gogameStorageToken string
 }
 
-func NewServer(address string, port int, handler *DataCenterService) *Server {
+func NewServer(address string, port int, handler *DataCenterService, gogameStorageToken string) *Server {
 	return &Server{
-		address: address,
-		port:    port,
-		handler: handler,
+		address:            address,
+		port:               port,
+		handler:            handler,
+		gogameStorageToken: gogameStorageToken,
 	}
 }
 
@@ -48,7 +50,7 @@ func (s *Server) Serve(rds *dao.RedisDao, db *dao.DBDao) {
 		grpc.WriteBufferSize(1024*1024))
 	// 注册服务
 	services.RegisterDataCenterServiceServer(ss, s.handler)
-	services.RegisterGogameStorageServiceServer(ss, newGogameStorageService(s.handler.db, s.handler.es))
+	services.RegisterGogameStorageServiceServer(ss, newGogameStorageService(s.handler.db, s.gogameStorageToken, s.handler.es))
 	// 注册ETCD
 	service, err := NewDefNamingService(rds, esindex.ServiceName("datacenter"), s.address, int32(s.port))
 	if err != nil {

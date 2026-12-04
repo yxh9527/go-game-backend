@@ -8,7 +8,6 @@ import (
 	"errors"
 	"go.uber.org/zap"
 	"micro_service/services"
-	"os"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -22,20 +21,21 @@ type gogameRepository interface {
 }
 type gogameStorageService struct {
 	services.UnimplementedGogameStorageServiceServer
-	db gogameRepository
-	es *dao.ESDao
+	db    gogameRepository
+	es    *dao.ESDao
+	token string
 }
 
-func newGogameStorageService(db gogameRepository, sources ...*dao.ESDao) *gogameStorageService {
+func newGogameStorageService(db gogameRepository, token string, sources ...*dao.ESDao) *gogameStorageService {
 	var es *dao.ESDao
 	if len(sources) > 0 {
 		es = sources[0]
 	}
-	return &gogameStorageService{db: db, es: es}
+	return &gogameStorageService{db: db, es: es, token: token}
 }
 
-func gogameAuthorize(ctx context.Context) error {
-	expected := os.Getenv("GOGAME_DATA_CENTER_TOKEN")
+func (d *gogameStorageService) authorize(ctx context.Context) error {
+	expected := d.token
 	md, _ := metadata.FromIncomingContext(ctx)
 	tokens := md.Get("x-gogame-storage-token")
 	if expected == "" {
@@ -66,7 +66,7 @@ func gogameError(err error) error {
 }
 
 func (d *gogameStorageService) Call(ctx context.Context, req *services.GogameStorageRequest) (*services.GogameStorageResponse, error) {
-	if err := gogameAuthorize(ctx); err != nil {
+	if err := d.authorize(ctx); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -125,7 +125,7 @@ func (d *gogameStorageService) Call(ctx context.Context, req *services.GogameSto
 }
 
 func (d *gogameStorageService) MatchTransaction(stream services.GogameStorageService_MatchTransactionServer) error {
-	if err := gogameAuthorize(stream.Context()); err != nil {
+	if err := d.authorize(stream.Context()); err != nil {
 		return err
 	}
 	first, err := stream.Recv()

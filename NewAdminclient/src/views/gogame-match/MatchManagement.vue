@@ -1,50 +1,82 @@
 <template>
-  <section class="match-management">
-    <div class="match-toolbar">
-      <span>比赛管理</span>
-      <div>
-        <button type="button" @click="reload">重新加载</button>
-        <a :href="managementUrl" target="_blank" rel="noopener noreferrer">独立窗口打开</a>
-      </div>
-    </div>
-    <p v-if="failed" class="match-error" role="alert">没有从比赛服务加载到比赛管理页。请检查部署网关是否将 /gogame-match/ 转发到 match 服务（默认端口 11040），再重新加载。</p>
-    <p v-else-if="loading" role="status">正在加载比赛管理…</p>
-    <iframe v-if="!failed" :key="frameKey" :src="managementUrl" title="比赛管理" referrerpolicy="no-referrer" @load="loaded" @error="failedToLoad" />
-  </section>
+  <div class="gogame-match">
+    <h1>比赛管理</h1>
+    <site-agent-picker @change="selectAgent" />
+    <div ref="management" v-html="markup"></div>
+  </div>
 </template>
 
 <script>
+import SiteAgentPicker from "@/components/SiteAgentPicker.vue";
+import { getToken } from "@/libs/util";
+import markup from "./matchManagementMarkup";
+import * as forms from "./managementForms";
+import { createAdminRequests } from "./managementRequests";
+import { createAdminSubmissions } from "./managementSubmissions";
+import { createAdminRefresh } from "./managementRefresh";
+
+const apiBase = "/api/auth/v1/gogame-match";
+
 export default {
-  name: 'gogame-match',
-  data() {
-    return { managementUrl: '/gogame-match/admin', frameKey: 0, loading: true, failed: false }
+  name: "GogameMatchManagement",
+  components: { SiteAgentPicker },
+  data: () => ({ markup, agentId: null }),
+  mounted() {
+    const root = this.$refs.management;
+    const disposers = [];
+    const page = forms.startAdminPage({
+      document: {
+        getElementById: (id) => root.querySelector("#" + id),
+        createElement: (tag) => document.createElement(tag),
+        get hidden() { return document.hidden; },
+      },
+      identity: () => ({ token: getToken() || "", agent: this.agentId ? String(this.agentId) : "" }),
+      apiBase,
+      fetch: (url, options) => {
+        const target = new URL(url, window.location.origin);
+        target.searchParams.set("token", getToken() || "");
+        return window.fetch(target, options);
+      },
+      crypto: window.crypto,
+      setInterval: window.setInterval.bind(window),
+      clearInterval: window.clearInterval.bind(window),
+      addEventListener: (_event, dispose) => disposers.push(dispose),
+      confirm: window.confirm.bind(window),
+      prompt: window.prompt.bind(window),
+      factories: { ...forms, createAdminRequests, createAdminSubmissions, createAdminRefresh },
+    });
+    this.disposeManagement = () => disposers.forEach((dispose) => dispose());
+    this.refreshManagement = () => {
+      page.adminRequests.sync();
+      if (this.agentId) root.querySelector("#refresh").click();
+    };
+    if (this.agentId) this.refreshManagement();
+  },
+  beforeDestroy() {
+    if (this.disposeManagement) this.disposeManagement();
   },
   methods: {
-    reload() {
-      this.failed = false
-      this.loading = true
-      this.frameKey += 1
+    selectAgent({ agentId }) {
+      this.agentId = agentId;
+      if (this.refreshManagement) this.refreshManagement();
     },
-    loaded(event) {
-      this.loading = false
-      try {
-        this.failed = event.target.contentDocument.title !== '比赛管理'
-      } catch (_) {
-        this.failed = true
-      }
-    },
-    failedToLoad() {
-      this.loading = false
-      this.failed = true
-    }
-  }
-}
+  },
+};
 </script>
 
-<style scoped>
-.match-management { background: #fff; padding: 12px; }
-.match-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 8px; }
-.match-toolbar button { cursor: pointer; padding: 6px 12px; margin-right: 12px; border: 1px solid #cdd3dd; border-radius: 4px; background: #fff; }
-.match-management iframe { width: 100%; height: max(640px, calc(100vh - 200px)); border: 0; }
-.match-error { color: #b42318; }
+<style>
+.gogame-match section { background:white;padding:20px;border-radius:12px;margin:18px 0 }
+.gogame-match label { display:inline-block;margin:6px 14px 6px 0 }
+.gogame-match input, .gogame-match select, .gogame-match button, .gogame-match textarea { font:inherit;border:1px solid #cdd3dd;border-radius:5px;padding:8px }
+.gogame-match button { cursor:pointer;background:#fff;margin:3px }
+.gogame-match button:hover { background:#edf3ff }
+.gogame-match button:disabled { opacity:.5 }
+.gogame-match textarea { box-sizing:border-box;width:100%;min-height:200px;font:14px monospace }
+.gogame-match table { border-collapse:collapse;width:100%;margin-top:16px }
+.gogame-match td, .gogame-match th { padding:10px;text-align:left;border-bottom:1px solid #e8ebf0 }
+.gogame-match small { color:#647084 }
+.gogame-match #notice { white-space:pre-wrap;min-height:24px }
+.gogame-match #notice[data-error="true"] { color:#b42318 }
+.gogame-match .scroll { overflow:auto }
+.gogame-match .hide { display:none }
 </style>

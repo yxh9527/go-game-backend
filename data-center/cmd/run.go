@@ -16,6 +16,11 @@ import (
 	"go.uber.org/zap"
 )
 
+type dataCenterRunConfig struct {
+	config.RunConfig   `yaml:",inline"`
+	GogameStorageToken string `yaml:"gogame_storage_token"`
+}
+
 var runCmd = &cobra.Command{
 	Use:   "run",
 	Short: "启动数据中心服务器",
@@ -38,17 +43,17 @@ func init() {
 }
 
 // 初始化基础配置
-func InitBaseConfig() *config.RunConfig {
+func InitBaseConfig() *dataCenterRunConfig {
 	yamlFile, err := os.ReadFile(RunConfigPath)
 	if err != nil {
 		zap.L().Fatal("读取基础配置失败", zap.Any("error", err))
 	}
-	config := &config.RunConfig{}
-	err = yaml.Unmarshal(yamlFile, config)
+	rc := &dataCenterRunConfig{}
+	err = yaml.Unmarshal(yamlFile, rc)
 	if err != nil {
 		zap.L().Fatal("解析基础配置异常", zap.Any("error", err))
 	}
-	return config
+	return rc
 }
 
 func run(cmd *cobra.Command, args []string) error {
@@ -60,11 +65,11 @@ func run(cmd *cobra.Command, args []string) error {
 	dao.NewRedisDao(rc.Redis.Host, rc.Redis.User, rc.Redis.Pwd)
 	dao.ConfigsInit()
 	dao.LoadConfig()
-	db, mdb, err := util.InitDB(rc)
+	db, mdb, err := util.InitDB(&rc.RunConfig)
 	if err != nil {
 		return err
 	}
-	es, eErr := util.InitES(rc)
+	es, eErr := util.InitES(&rc.RunConfig)
 	if eErr != nil {
 		zap.L().Error("创建es客户端失败", zap.Error(err))
 		return nil
@@ -73,7 +78,7 @@ func run(cmd *cobra.Command, args []string) error {
 	syncer.Start()
 	defer syncer.Stop()
 	handler := rpc.NewDataCenterService(db, mdb, es)
-	rpcServer := rpc.NewServer(rc.ServerIp, rc.ServerPort, handler)
+	rpcServer := rpc.NewServer(rc.ServerIp, rc.ServerPort, handler, rc.GogameStorageToken)
 	go rpcServer.Serve(dao.RedisIns(), dao.NewDBDao(db, mdb))
 	defer rpcServer.Stop()
 	zap.L().Info("服务器启动成功")
