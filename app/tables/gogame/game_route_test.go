@@ -27,7 +27,6 @@ func TestProjectGameRoutesPreservesLegacyClassification(t *testing.T) {
 }
 func TestProjectGameRoutesRejectsAmbiguousAndInvalidIdentities(t *testing.T) {
 	for _, games := range [][]*manager.Game{
-		{routeGame(91001, 19, 19), routeGame(91002, 19, 19)},
 		{routeGame(91001, 19, 19), {Number: 91001, GameType: 1}},
 		{routeGame(0, 19, 19)}, {routeGame(91001, 0, 19)},
 		{{Number: 91001, ClientGameType: routeUint(19)}},
@@ -35,5 +34,16 @@ func TestProjectGameRoutesRejectsAmbiguousAndInvalidIdentities(t *testing.T) {
 		if _, err := ProjectGameRoutes(games); err == nil {
 			t.Fatalf("invalid routes accepted: %+v", games)
 		}
+	}
+}
+
+func TestProjectGameRoutesAllowsSharedClientPair(t *testing.T) {
+	routes, err := ProjectGameRoutes([]*manager.Game{
+		routeGame(91025, 21, 25),
+		routeGame(93022, 21, 25),
+		routeGame(93023, 21, 25),
+	})
+	if err != nil || len(routes) != 3 {
+		t.Fatalf("routes=%v error=%v", routes, err)
 	}
 }

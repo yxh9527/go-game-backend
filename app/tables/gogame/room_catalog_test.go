@@ -2,6 +2,7 @@ package gogame
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -16,14 +17,20 @@ func TestDevelopmentRoomCatalogMatchesTestLobby(t *testing.T) {
 	}
 	got := make(map[int32]int)
 	seen := make(map[string]bool)
+	financialKeys := make(map[string]bool)
 	for _, row := range rows {
-		if row == nil || row.State != 1 || row.GameRoomConfigId <= 0 || row.Payload == "" {
+		if row == nil || row.State != 1 || row.GameRoomConfigId <= 0 || row.GameNumber == nil || row.FinanceLevel == nil || row.Payload == "" {
 			t.Fatalf("invalid enabled room in development catalog: %+v", row)
 		}
 		key := roomCatalogIdentity(row)
 		if seen[key] {
 			t.Fatalf("duplicate development room identity %s", key)
 		}
+		financialKey := fmt.Sprintf("%d:%d", *row.GameNumber, *row.FinanceLevel)
+		if financialKeys[financialKey] {
+			t.Fatalf("duplicate game_number/finance_level %s", financialKey)
+		}
+		financialKeys[financialKey] = true
 		seen[key] = true
 		got[row.GameType]++
 		var payload map[string]any

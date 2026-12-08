@@ -39,6 +39,7 @@ func PlayerModels() []any {
 func SeedIfEmpty(m, p *gorm.DB) {
 	_ = p
 	now := time.Now().Unix()
+	seedDevelopmentRooms(m, now)
 	seedAwards(m, now)
 	seedBlinds(m, now)
 	seedTickets(m, now)
@@ -48,7 +49,6 @@ func SeedIfEmpty(m, p *gorm.DB) {
 	seedHoldemCatalogIfMissing(m, now)
 	seedZjhIfMissing(m, now)
 	seedSgayIfMissing(m, now)
-	seedDevelopmentRooms(m, now)
 	seedMatches(m, now)
 }
 

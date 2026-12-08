@@ -63,6 +63,18 @@ func seedDevelopmentRooms(m *gorm.DB, now int64) {
 	if err := m.Where("room_type IN ?", roomTypes).Find(&existing).Error; err != nil {
 		panic(err)
 	}
+	catalogByIdentity := make(map[string]*RoomConfig, len(catalog))
+	for _, row := range catalog {
+		catalogByIdentity[roomCatalogIdentity(row)] = row
+	}
+	for _, row := range existing {
+		source := catalogByIdentity[roomCatalogIdentity(row)]
+		if source != nil && row.GameNumber == nil && source.GameNumber != nil {
+			if err := m.Model(row).UpdateColumn("game_number", *source.GameNumber).Error; err != nil {
+				panic(fmt.Errorf("link existing room configuration to financial game: %w", err))
+			}
+		}
+	}
 	missing := missingDevelopmentRooms(catalog, existing)
 	if len(missing) == 0 {
 		return

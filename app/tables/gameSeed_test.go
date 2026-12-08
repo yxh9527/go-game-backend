@@ -7,10 +7,10 @@ import (
 	"app/tables/manager"
 )
 
-func TestGameServerSeedsProjectToUniqueRoutes(t *testing.T) {
+func TestGameServerSeedsProjectToDistinctFinancialGames(t *testing.T) {
 	seeds := GameServerSeeds()
-	if len(seeds) != 24 {
-		t.Fatalf("got %d game-server room seeds, want 24", len(seeds))
+	if len(seeds) != 57 {
+		t.Fatalf("got %d game-server room seeds, want 57", len(seeds))
 	}
 
 	games := make([]*manager.Game, 0, len(seeds))
@@ -24,9 +24,21 @@ func TestGameServerSeedsProjectToUniqueRoutes(t *testing.T) {
 
 	routes, err := gogame.ProjectGameRoutes(games)
 	if err != nil {
-		t.Fatalf("server seeds do not form a valid route catalogue: %v", err)
+		t.Fatalf("server seeds do not form a valid financial game catalogue: %v", err)
 	}
 	if len(routes) != len(seeds) {
 		t.Fatalf("projected %d routes from %d seeds", len(routes), len(seeds))
+	}
+}
+
+func TestZjhPlayModesHaveDistinctNumbers(t *testing.T) {
+	byMode := make(map[uint32]int)
+	for _, seed := range GameServerSeeds() {
+		if seed.ClientGameType == 21 && seed.RoomType == 25 {
+			byMode[uint32(seed.Number)]++
+		}
+	}
+	if len(byMode) != 3 {
+		t.Fatalf("got %d ZJH financial game numbers, want standard/look-one/look-two", len(byMode))
 	}
 }

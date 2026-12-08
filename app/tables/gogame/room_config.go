@@ -2,7 +2,8 @@ package gogame
 
 // RoomConfig 大厅 op=38 房间配置。Payload 存客户端 roomInfoData 对象 JSON。
 type RoomConfig struct {
-	FinanceLevel     *uint32 `gorm:"column:finance_level;type:int unsigned" json:"finance_level"`
+	FinanceLevel     *uint32 `gorm:"column:finance_level;type:int unsigned;uniqueIndex:uq_gg_room_finance_key,priority:2" json:"finance_level"`
+	GameNumber       *uint32 `gorm:"column:game_number;type:int unsigned;index;uniqueIndex:uq_gg_room_finance_key,priority:1" json:"game_number"`
 	Id               int64   `gorm:"column:id;primaryKey;autoIncrement;" json:"id"`
 	GameType         int32   `gorm:"column:game_type;index;default:0;" json:"game_type"`
 	SubGameType      int32   `gorm:"column:sub_game_type;default:0;" json:"sub_game_type"`
