@@ -6,6 +6,8 @@ import (
 	"app/tables/manager"
 	"app/tables/player"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"time"
 
 	"gorm.io/gorm"
@@ -196,4 +198,137 @@ func InitMysqlDb(m, p *gorm.DB) {
 	p.AutoMigrate(gogame.PlayerModels()...)
 	p.AutoMigrate(&gogame.ScratchTicketStorage{})
 	gogame.SeedIfEmpty(m, p)
+	seedMissingGamePoolLevels(m)
+}
+
+func defaultPoolConfigItem() poolConfigItem {
+	return poolConfigItem{
+		Min: "300", Normal: "900", Max: "3000", NormalRate: "0.99",
+		MinRate: "0.99", MaxRate: "0.99", Control: "1", Revenue: "0.03", Base: "0",
+	}
+}
+
+func seedMissingGamePoolLevels(m *gorm.DB) {
+	var games []manager.Game
+	if err := m.Find(&games).Error; err != nil {
+		panic(err)
+	}
+
+	gamesByNumber := make(map[uint32]manager.Game, len(games))
+	for _, game := range games {
+		if game.Number <= 0 || uint64(game.Number) > uint64(^uint32(0)) ||
+			game.ClientGameType == nil || game.RoomType == nil || game.ConfName == "" {
+			continue
+		}
+		gamesByNumber[uint32(game.Number)] = game
+	}
+
+	var rooms []gogame.RoomConfig
+	if err := m.Where("game_number IS NOT NULL OR finance_level IS NOT NULL").Find(&rooms).Error; err != nil {
+		panic(err)
+	}
+	levelsByGame := make(map[uint32]map[uint32]bool)
+	seenFinanceKeys := make(map[string]bool)
+	for _, room := range rooms {
+		if room.GameNumber == nil || room.FinanceLevel == nil || *room.GameNumber == 0 || *room.FinanceLevel == 0 {
+			panic("gg_room_config has an invalid game_number/finance_level")
+		}
+		if _, exists := gamesByNumber[*room.GameNumber]; !exists {
+			panic(fmt.Sprintf("gg_room_config references missing gp_game.number %d", *room.GameNumber))
+		}
+		financeKey := fmt.Sprintf("%d:%d", *room.GameNumber, *room.FinanceLevel)
+		if seenFinanceKeys[financeKey] {
+			panic("duplicate gg_room_config game_number/finance_level: " + financeKey)
+		}
+		seenFinanceKeys[financeKey] = true
+		if levelsByGame[*room.GameNumber] == nil {
+			levelsByGame[*room.GameNumber] = make(map[uint32]bool)
+		}
+		levelsByGame[*room.GameNumber][*room.FinanceLevel] = true
+	}
+
+	for number, game := range gamesByNumber {
+		key := esindex.ConfigKey("pool", game.ConfName)
+		var existing []manager.PoolConfig
+		if err := m.Where("`key` = ?", key).Limit(2).Find(&existing).Error; err != nil {
+			panic(err)
+		}
+		if len(existing) > 1 {
+			panic("duplicate pool configuration key: " + key)
+		}
+
+		value := make(map[string]json.RawMessage)
+		pool := make(map[string]json.RawMessage)
+		missing := len(existing) == 0
+		if missing {
+			metadata := map[string]any{
+				"symbol": game.ConfName,
+				"name":   game.ConfName,
+				"nameZH": game.NameZH,
+				"gameId": game.Number,
+			}
+			for field, item := range metadata {
+				encoded, err := json.Marshal(item)
+				if err != nil {
+					panic(err)
+				}
+				value[field] = encoded
+			}
+		} else {
+			if err := json.Unmarshal([]byte(existing[0].Value), &value); err != nil {
+				panic(fmt.Errorf("decode pool configuration %s: %w", key, err))
+			}
+			if value == nil {
+				value = make(map[string]json.RawMessage)
+			}
+			if raw := value["pool"]; len(raw) > 0 {
+				if err := json.Unmarshal(raw, &pool); err != nil {
+					panic(fmt.Errorf("decode pool levels %s: %w", key, err))
+				}
+			}
+		}
+
+		levels := levelsByGame[number]
+		if len(levels) == 0 {
+			levels = map[uint32]bool{1: true}
+		}
+		levels[1] = true
+		defaultItem, err := json.Marshal(defaultPoolConfigItem())
+		if err != nil {
+			panic(err)
+		}
+		if levelOne, exists := pool["1"]; exists {
+			defaultItem = levelOne
+		}
+
+		changed := missing
+		for level := range levels {
+			levelKey := strconv.FormatUint(uint64(level), 10)
+			if _, exists := pool[levelKey]; exists {
+				continue
+			}
+			pool[levelKey] = defaultItem
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+
+		encodedPool, err := json.Marshal(pool)
+		if err != nil {
+			panic(err)
+		}
+		value["pool"] = encodedPool
+		encodedValue, err := json.Marshal(value)
+		if err != nil {
+			panic(err)
+		}
+		if missing {
+			if err := m.Create(&manager.PoolConfig{Key: key, Value: string(encodedValue)}).Error; err != nil {
+				panic(err)
+			}
+		} else if err := m.Model(&manager.PoolConfig{}).Where("`key` = ?", key).Update("value", string(encodedValue)).Error; err != nil {
+			panic(err)
+		}
+	}
 }
