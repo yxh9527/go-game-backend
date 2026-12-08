@@ -53,12 +53,13 @@ func NewRouter() *gin.Engine {
 	//设置跨域
 	g.Use(Cors())
 	g.GET("/api/gen", func(c *gin.Context) {
-		aesKey := "1356CCA67971C527"
-		aesIv := "BD36A1A5D6F936EC"
-		agentMd5key := "2904D1C1DEFEA6F8F3110CB3ABCE2360"
+		const agentID = 1
+		aesKey := "HGVDJPZ2RRBFFB9D"
+		aesIv := "7CXNDBXF5BF1E124"
+		agentMd5key := "3ZQTH5ASCR8RROP0UM5U0S7AU6OAUJ9R"
 		params, md5Key := "", ""
 		timeStamp := time.Now().Unix()
-		md5Key = fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d%d%s", 0, timeStamp, agentMd5key))))
+		md5Key = fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d%d%s", agentID, timeStamp, agentMd5key))))
 		at := c.Query("s")
 		switch at {
 		case API_LOGIN.String():
@@ -130,7 +131,8 @@ func NewRouter() *gin.Engine {
 			}
 			params = dst
 		}
-		c.Redirect(http.StatusPermanentRedirect, fmt.Sprintf("/channelHandle?agent=0&timestamp=%d&param=%s&key=%s", timeStamp, params, md5Key))
+		c.Header("Cache-Control", "no-store")
+		c.Redirect(http.StatusFound, fmt.Sprintf("/channelHandle?agent=%d&timestamp=%d&param=%s&key=%s", agentID, timeStamp, params, md5Key))
 	})
 	g.GET("/channelHandle", func(c *gin.Context) {
 		limitC <- 1

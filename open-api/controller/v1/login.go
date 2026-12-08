@@ -72,20 +72,18 @@ func mapClientApiLanguage(lang string) string {
 	}
 }
 
-/**
- * 生成指向 fgServer clientApi 的进游 URL。
- * 形如: {base}/game?type=h5&gamecode=api&language=zh-cn&userId=1234&token=SESSION@...
- */
-func buildClientApiGameURL(baseURL, gamecode, lang string, userId int64, token string) string {
+// buildClientApiGameURL formats the client and room types from the game catalogue.
+func buildClientApiGameURL(baseURL string, clientGameType, roomType uint32, lang string, userId int64, token string) string {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	code := strings.TrimSpace(gamecode)
+	uid := strconv.FormatInt(userId, 10)
 	values := url.Values{}
-	values.Set("type", "h5")
-	values.Set("gamecode", code)
 	values.Set("language", mapClientApiLanguage(lang))
-	values.Set("userId", strconv.FormatInt(userId, 10))
-	values.Set("token", strings.TrimSpace(token))
-	return fmt.Sprintf("%s/game?%s", base, values.Encode())
+	values.Set("userId", uid)
+	values.Set("userToken", token)
+	values.Set("openId", uid)
+	values.Set("isOb", "false")
+	values.Set("v", "2.0.1279")
+	return fmt.Sprintf("%s/%d/%d/?%s", base, clientGameType, roomType, values.Encode())
 }
 
 // for test
@@ -110,6 +108,11 @@ func Login(ctx *gin.Context, params url.Values, agent *manager.Agent) {
 	if game.State != 1 {
 		ctx.JSON(http.StatusOK, GetJsonObj(API_LOGIN.String(), &SimpleResp{Code: int(CODE_GAME_PROHIBIT)}))
 		zap.L().Error("游戏维护中", zap.Any("gameId", symbol), zap.Any("state", game.State))
+		return
+	}
+	if game.ClientGameType == nil || game.RoomType == nil || *game.ClientGameType == 0 || *game.RoomType == 0 {
+		ctx.JSON(http.StatusOK, GetJsonObj(API_LOGIN.String(), &SimpleResp{Code: int(CODE_REQUEST_ERR)}))
+		zap.L().Error("gp_game clientGameType or roomType is missing", zap.String("symbol", symbol))
 		return
 	}
 	var userId int64 = 0
@@ -187,10 +190,11 @@ func Login(ctx *gin.Context, params url.Values, agent *manager.Agent) {
 		ctx.JSON(http.StatusOK, GetJsonObj(API_LOGIN.String(), &SimpleResp{Code: int(CODE_REQUEST_ERR)}))
 		return
 	}
-	// GameUrls 配置为 clientApi 根地址，例如 http://172.21.211.216:9700
+	// GameUrls contains the public hall base addresses.
 	requestUrl := buildClientApiGameURL(
 		arr[rand.Intn(len(arr))],
-		game.ConfName,
+		*game.ClientGameType,
+		*game.RoomType,
 		lang,
 		player.Id,
 		session.Mgckey,
@@ -282,7 +286,8 @@ func Login(ctx *gin.Context, params url.Values, agent *manager.Agent) {
 // 	// GameUrls 配置为 clientApi 根地址，例如 http://172.21.211.216:9700
 // 	requestUrl := buildClientApiGameURL(
 // 		arr[rand.Intn(len(arr))],
-// 		game.ConfName,
+// 		*game.ClientGameType,
+// 		*game.RoomType,
 // 		lang,
 // 		player.Id,
 // 		session.Mgckey,

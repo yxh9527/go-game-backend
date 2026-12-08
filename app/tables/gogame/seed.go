@@ -48,6 +48,7 @@ func SeedIfEmpty(m, p *gorm.DB) {
 	seedHoldemCatalogIfMissing(m, now)
 	seedZjhIfMissing(m, now)
 	seedSgayIfMissing(m, now)
+	seedDevelopmentRooms(m, now)
 	seedMatches(m, now)
 }
 
