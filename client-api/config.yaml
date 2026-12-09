@@ -18,7 +18,7 @@ mysql:
     database: "go_manager"
 elastic:
   hosts:
-    - "http://172.21.211.219:9300"
+    - "http://172.21.211.219:9530"
   username: "elastic"
   password: "000000"
 server_ip: "172.21.211.219"
