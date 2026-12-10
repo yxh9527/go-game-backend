@@ -143,7 +143,7 @@ end
 local reserved=tonumber(redis.call('ZSCORE',KEYS[5],issue.poolMember) or '0')
 local budget=tonumber(issue.basePoolAfterBet)
 if not budget or budget>9007199254740991 or reserved<0 or reserved>9007199254740991-total then return redis.error_reply('SCRATCH_POOL_INVALID') end
-if tonumber(issue.basePoolAfterBet)-reserved<total then return redis.error_reply('SCRATCH_POOL_INSUFFICIENT') end
+-- Pool budget admission is temporarily disabled; atomic purchase and reservation remain.
 local result=issue.result;result.walletAmount=balance
 local receipt=cjson.encode({fingerprint=issue.fingerprint,result=result,rounds=references,referencesOnly=true,createdAt=tonumber(ARGV[3])})
 local function applyCash()

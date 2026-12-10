@@ -395,7 +395,7 @@ func TestScratchManualWholeRefundClosesTheTicketWithoutASecondClaim(t *testing.T
 	}
 }
 
-func TestScratchMissingOwnershipStorageAndInsufficientPoolCannotDebit(t *testing.T) {
+func TestScratchRequiresOwnershipButTemporarilyAllowsInsufficientPool(t *testing.T) {
 	f := newScratchFixture(t)
 	input, _ := f.purchase(true)
 	mirror := f.svc.testScratchMirror
@@ -407,11 +407,11 @@ func TestScratchMissingOwnershipStorageAndInsufficientPoolCannotDebit(t *testing
 	f.svc.testScratchMirror = mirror
 	config.CfgIns.Pool.Default["test-scratch"].Pool[1].Base = decimal.Zero
 	_, response = f.call("issue", input)
-	if response.Success || response.Code != services.ErrorCode_NO_ENOUGH_POOL_MONEY || f.balance(42) != 100000 {
-		t.Fatal("purchase did not preflight the full prize reservation")
+	if !response.Success || f.balance(42) != 98000 {
+		t.Fatalf("low pool must not block an atomic book purchase: response=%+v balance=%d", response, f.balance(42))
 	}
 	ids, _ := f.rd.ScratchPending(input.ScratchScope)
-	if len(ids) != 0 {
-		t.Fatal("failed preflight installed paid tickets")
+	if len(ids) != 20 {
+		t.Fatal("successful purchase must preserve ticket ownership")
 	}
 }

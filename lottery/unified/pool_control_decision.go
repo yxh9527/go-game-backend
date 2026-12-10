@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"app/config"
-	"lottery/dao"
 
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
@@ -241,7 +240,7 @@ func (d *LotteryService) GetPoolControlDecision(
 		return resp, nil
 	}
 
-	runtime, code := d.resolveRuntime(req.Agent, req.GameId, req.Level)
+	_, code := d.resolveRuntime(req.Agent, req.GameId, req.Level)
 	if code != services.ErrorCode_OK {
 		resp.Code = code
 		resp.Reason = "INVALID_REQUEST"
@@ -274,33 +273,9 @@ func (d *LotteryService) GetPoolControlDecision(
 		return resp, nil
 	}
 
-	userID := req.UserId
-
-	poolAvailable := decimal.Zero
-	if !d.testSkipPoolSideEffects {
-		poolAvailable = dao.CacheIns().GetUnifiedPool(int64(req.Agent), runtime.PoolSymbol)
-	}
-	resp.PoolAvailableCny = decimalString(poolAvailable)
-
+	// Temporarily assume every validated candidate is affordable.
 	for i := range candidates {
-		c := &candidates[i]
-		if !c.NetPayoutCNY.IsPositive() {
-			// 净赔付 <= 0：水池不承担额外支出，始终可接受。
-			c.Affordable = true
-			continue
-		}
-		if d.testSkipPoolSideEffects {
-			// 单测可注入：默认认为正净赔付可接受，避免依赖 Redis 水池。
-			c.Affordable = true
-			continue
-		}
-		c.Affordable = d.canAffordRoundNetPayout(
-			req.Agent,
-			userID,
-			runtime,
-			c.BetCNY,
-			c.PayoutCNY,
-		)
+		candidates[i].Affordable = true
 	}
 
 	selected, reason := selectPoolControlCandidate(candidates, req.PreferredMode)

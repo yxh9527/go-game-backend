@@ -1699,7 +1699,7 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 	// 够赔按整局净赔付判断：仅当 本局赔付-本局总下注 > 0 时走 Lottery 可赔付公式。
 	totalBet := d.totalBetCNY(round)
 	statsUserID := req.Items[0].UserId
-	if !d.canAffordRoundNetPayout(req.Agent, statsUserID, runtime, totalBet, totalPayoutCNY) {
+	if !dao.AssumePoolSufficient && !d.canAffordRoundNetPayout(req.Agent, statsUserID, runtime, totalBet, totalPayoutCNY) {
 		resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
 		resp.Reason = "INSUFFICIENT_POOL"
 		return resp, nil
@@ -2231,7 +2231,7 @@ func (d *LotteryService) Settlement(_ context.Context, req *services.SettlementR
 		} else if round.State == string(financeStateBetting) && totalPayoutCNY.IsPositive() {
 			// 无预留下的正赔付：与 PrePay 一致，按整局净赔付走 Lottery 可赔付公式。
 			statsUserID := req.Items[0].UserId
-			if !d.canAffordRoundNetPayout(round.Agent, statsUserID, runtime, d.totalBetCNY(round), totalPayoutCNY) {
+			if !dao.AssumePoolSufficient && !d.canAffordRoundNetPayout(round.Agent, statsUserID, runtime, d.totalBetCNY(round), totalPayoutCNY) {
 				resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
 				return resp, nil
 			}

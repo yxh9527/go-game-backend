@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/olivere/elastic/v7"
 	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"math"
@@ -380,10 +381,31 @@ func (dd *DBDao) indexCenterRecords(ctx context.Context, es *ESDao, records []Us
 	}
 	for i, item := range resp.Items {
 		if len(item) != 1 {
+			zap.L().Error("user-center ES bulk item shape invalid",
+				zap.String("index", index), zap.Int("itemIndex", i), zap.Int("itemCount", len(item)))
 			return nil, status.Error(codes.Unavailable, "invalid user-center storage item")
 		}
-		for _, outcome := range item {
+		for action, outcome := range item {
 			if outcome == nil || outcome.Status < 200 || outcome.Status >= 300 && outcome.Status != 409 {
+				fields := []zap.Field{
+					zap.String("index", index),
+					zap.Int("itemIndex", i),
+					zap.String("action", action),
+				}
+				if outcome == nil {
+					fields = append(fields, zap.String("reason", "nil bulk outcome"))
+				} else {
+					fields = append(fields, zap.String("documentId", outcome.Id), zap.Int("status", outcome.Status))
+					if outcome.Error != nil {
+						fields = append(fields,
+							zap.String("errorType", outcome.Error.Type),
+							zap.String("errorReason", outcome.Error.Reason),
+							zap.String("errorIndex", outcome.Error.Index),
+							zap.String("errorPhase", outcome.Error.Phase),
+						)
+					}
+				}
+				zap.L().Error("user-center ES bulk item rejected", fields...)
 				return nil, status.Error(codes.Unavailable, "user-center record storage rejected batch")
 			}
 			if outcome.Status == 409 {
@@ -396,8 +418,9 @@ func (dd *DBDao) indexCenterRecords(ctx context.Context, es *ESDao, records []Us
 	return map[string]any{"stored": len(records)}, nil
 }
 func (dd *DBDao) centerTickets(ctx context.Context, q UserCenterQuery) (any, error) {
-	if dd.db == nil {
-		return nil, status.Error(codes.Unavailable, "user-center ticket storage unavailable")
+	table, err := dd.matchTicketTable(ctx)
+	if err != nil {
+		return nil, err
 	}
 	type ticketEvent struct {
 		ID       string
@@ -406,15 +429,16 @@ func (dd *DBDao) centerTickets(ctx context.Context, q UserCenterQuery) (any, err
 		SourceID int
 	}
 	// Issuance and use timestamps already exist on ticket holdings; no new ledger.
-	sql := "SELECT * FROM (SELECT CONCAT('issued:',h.id) AS id,h.create_time AS created,1 AS num,0 AS source_id FROM gg_ticket_hold h JOIN gg_ticket t ON t.id=h.ticket_id WHERE h.owner=? AND t.currency=? UNION ALL SELECT CONCAT('used:',h.id),h.use_time,-1,1 FROM gg_ticket_hold h JOIN gg_ticket t ON t.id=h.ticket_id WHERE h.owner=? AND t.currency=? AND h.is_use=1) events WHERE created>=? AND created<=?"
+	// Ticket definitions live in the manager DB; holdings live in the player DB.
+	sql := "SELECT * FROM (SELECT CONCAT('issued:',h.id) AS id,h.create_time AS created,1 AS num,0 AS source_id FROM " + table + " h JOIN gg_ticket t ON t.id=h.ticket_id WHERE h.owner=? AND t.currency=? UNION ALL SELECT CONCAT('used:',h.id),h.use_time,-1,1 FROM " + table + " h JOIN gg_ticket t ON t.id=h.ticket_id WHERE h.owner=? AND t.currency=? AND h.is_use=1) events WHERE created>=? AND created<=?"
 	args := []any{q.UserID, q.Currency, q.UserID, q.Currency, q.StartTime / 1000, q.EndTime / 1000}
 	var total int64
-	if err := dd.db.WithContext(ctx).Raw("SELECT COUNT(*) FROM ("+sql+") count_events", args...).Scan(&total).Error; err != nil {
+	if err := dd.manager.WithContext(ctx).Raw("SELECT COUNT(*) FROM ("+sql+") count_events", args...).Scan(&total).Error; err != nil {
 		return nil, err
 	}
 	var events []ticketEvent
 	pagedArgs := append(append([]any{}, args...), q.Size, (q.Page-1)*q.Size)
-	if err := dd.db.WithContext(ctx).Raw(sql+" ORDER BY created DESC,id DESC LIMIT ? OFFSET ?", pagedArgs...).Scan(&events).Error; err != nil {
+	if err := dd.manager.WithContext(ctx).Raw(sql+" ORDER BY created DESC,id DESC LIMIT ? OFFSET ?", pagedArgs...).Scan(&events).Error; err != nil {
 		return nil, err
 	}
 	logs := make([]map[string]any, 0, len(events))

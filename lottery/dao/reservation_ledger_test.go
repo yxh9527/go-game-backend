@@ -80,6 +80,27 @@ func TestReservationLedgerReleaseIdempotentAndIsolated(t *testing.T) {
 	}
 }
 
+func TestPoolReserveAssumesSufficientBudgetButKeepsAtomicLedger(t *testing.T) {
+	_, rd := newTestRedis(t)
+	base := decimal.RequireFromString("0.01")
+	amount := decimal.RequireFromString("500.00")
+	first, err := rd.TryReserveAgentPoolWithLedger(1, "game_1", base, amount, "res-large", "round-large")
+	if err != nil || !first.Ok {
+		t.Fatalf("low pool must not reject a valid game result: %+v err=%v", first, err)
+	}
+	duplicate, err := rd.TryReserveAgentPoolWithLedger(1, "game_1", base, amount, "res-large", "round-large")
+	if err != nil || !duplicate.Ok || !duplicate.AlreadyActive {
+		t.Fatalf("same reservation must be idempotent: %+v err=%v", duplicate, err)
+	}
+	if got := rd.GetAgentReserved(1, "game_1"); !got.Equal(amount) {
+		t.Fatalf("reservation was duplicated or lost: %s", got)
+	}
+	released, err := rd.ReleaseAgentReservedWithLedger(1, "game_1", amount, "res-large", "round-large", "settle-large", "SETTLE", false)
+	if err != nil || !released.Ok {
+		t.Fatalf("settlement should release the exact reservation: %+v err=%v", released, err)
+	}
+}
+
 func TestSettleWalletMarkerIdempotent(t *testing.T) {
 	mr, rd := newTestRedis(t)
 	mr.HSet("player_7", "id", "7")

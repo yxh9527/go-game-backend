@@ -91,7 +91,7 @@ return {2, updated}
 local current = tonumber(redis.call("ZSCORE", KEYS[1], ARGV[1]) or "0")
 local basePool = tonumber(ARGV[2])
 local requested = tonumber(ARGV[3])
-if basePool - current < requested then
+if requested < 0 then
     return 0
 end
 redis.call("ZINCRBY", KEYS[1], requested, ARGV[1])
@@ -129,7 +129,7 @@ end
 local current = tonumber(redis.call("ZSCORE", KEYS[1], ARGV[1]) or "0")
 local basePool = tonumber(ARGV[2])
 local requested = tonumber(ARGV[3])
-if basePool - current < requested then
+if requested < 0 then
   return 0
 end
 redis.call("ZINCRBY", KEYS[1], requested, ARGV[1])
@@ -193,10 +193,6 @@ local newAmount = tonumber(ARGV[5])
 local delta = newAmount - oldAmount
 local current = tonumber(redis.call("ZSCORE", KEYS[1], ARGV[1]) or "0")
 if delta > 0 then
-  local basePool = tonumber(ARGV[2])
-  if basePool - current < delta then
-    return 0
-  end
   redis.call("ZINCRBY", KEYS[1], delta, ARGV[1])
 elseif delta < 0 then
   local released = -delta

@@ -117,7 +117,7 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 		resp.Code = services.ErrorCode_SYSTEM_ERROR
 		return resp
 	}
-	if !d.testSkipPoolSideEffects {
+	if !d.testSkipPoolSideEffects && !dao.AssumePoolSufficient {
 		funded, err := dao.CacheIns().CanFundSeatNet(int64(req.Agent), runtime.PoolSymbol, poolItem.Base, totalNet)
 		if err != nil {
 			resp.Code = services.ErrorCode_SYSTEM_ERROR

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"net/http"
@@ -14,6 +17,53 @@ import (
 
 func reportFixture() UserCenterRecord {
 	return UserCenterRecord{ID: "report-one", UserID: 42, AgentID: 7, Currency: "CNY", GameID: "holdem", RoomType: 19, RoomID: 700000, Inning: 1, EndedAt: time.Now().UnixMilli(), EffectiveBet: 100, Net: 50, Players: json.RawMessage(`[]`), Detail: json.RawMessage(`{}`)}
+}
+
+func TestRejectedUserCenterBulkItemLogsElasticsearchReason(t *testing.T) {
+	observed, logs := observer.New(zapcore.ErrorLevel)
+	previous := zap.ReplaceGlobals(zap.New(observed))
+	defer previous()
+	dd, es, _ := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"_id":%q,"found":true,"_source":%s}`, strings.TrimPrefix(r.URL.Path, "/go_gogame_records/_doc/"), mustReportJSON(t, reportFixture()))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"errors":true,"items":[{"create":{"_index":"go_gogame_records","_id":"es-document-42","status":429,"error":{"type":"es_rejected_execution_exception","reason":"rejected execution of coordinating operation"}}}]}`)
+	})
+	record := reportFixture()
+	_, err := dd.WriteUserCenter(context.Background(), es, []UserCenterRecord{record})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected gRPC UNAVAILABLE, got %v", err)
+	}
+	entries := logs.FilterMessage("user-center ES bulk item rejected").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected one ES rejection log, got %d", len(entries))
+	}
+	fields := map[string]any{}
+	for _, field := range entries[0].Context {
+		switch field.Type {
+		case zapcore.StringType:
+			fields[field.Key] = field.String
+		case zapcore.Int64Type:
+			fields[field.Key] = field.Integer
+		default:
+			fields[field.Key] = field.Interface
+		}
+	}
+	for key, want := range map[string]any{
+		"index":       "go_gogame_records",
+		"action":      "create",
+		"documentId":  "es-document-42",
+		"status":      int64(429),
+		"errorType":   "es_rejected_execution_exception",
+		"errorReason": "rejected execution of coordinating operation",
+	} {
+		if fields[key] != want {
+			t.Errorf("%s=%v want %v; fields=%v", key, fields[key], want, fields)
+		}
+	}
 }
 
 func TestReportsWriteDirectlyToESWithoutMySQLRawStorage(t *testing.T) {

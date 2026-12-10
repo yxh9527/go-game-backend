@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"regexp"
@@ -127,6 +128,17 @@ func CashApply(ctx context.Context, client redis.UniversalClient, request CashRe
 	}
 	encoded, _ := json.Marshal(request)
 	result, err := client.Eval(ctx, cashwallet.Apply, keys, encoded).Text()
+	if err != nil {
+		stepKinds := make([]string, len(request.Steps))
+		for i, step := range request.Steps {
+			stepKinds[i] = step.Kind
+		}
+		accounts := make([]string, len(request.Accounts))
+		for i, account := range request.Accounts {
+			accounts[i] = fmt.Sprintf("%d:%d:%s", account.AgentID, account.UserID, account.Currency)
+		}
+		zap.L().Error("gogame cashApply rejected", zap.String("requestId", request.ID), zap.Strings("accounts", accounts), zap.Strings("stepKinds", stepKinds), zap.Error(err))
+	}
 	return json.RawMessage(result), cashError(err)
 }
 func (dd *DBDao) gogameCash(ctx context.Context, operation, payload string) (any, error) {

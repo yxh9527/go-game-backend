@@ -164,9 +164,16 @@ func TestUserCenterTournamentUsesRealRegistrationsAndPaidRewards(t *testing.T) {
 func TestUserCenterTicketHistoryReadsExistingHoldingTimestamps(t *testing.T) {
 	dd, es, q := centerFixture(t, func(w http.ResponseWriter, r *http.Request) { t.Error("ticket history must not query ES") })
 	now := time.Now().Unix()
-	database, _ := gogameTestDB(t, gogameSQLStep{contains: "gg_ticket_hold", columns: []string{"count"}, values: [][]driver.Value{{int64(2)}}},
-		gogameSQLStep{contains: "gg_ticket_hold", columns: []string{"id", "created", "num", "source_id"}, values: [][]driver.Value{{"used:1", now, int64(-1), int64(1)}, {"issued:1", now - 100, int64(1), int64(0)}}})
-	dd.db = database
+	const serverID = "11111111-1111-1111-1111-111111111111"
+	metadata := func(schema string) gogameSQLStep {
+		return gogameSQLStep{contains: "SELECT @@server_uuid", columns: []string{"server_id", "db_name"}, values: [][]driver.Value{{serverID, schema}}}
+	}
+	join := "FROM `go_player`.`gg_ticket_hold` h JOIN gg_ticket t ON t.id=h.ticket_id"
+	managerDB, managerScript := gogameTestDB(t, metadata("go_manager"),
+		gogameSQLStep{contains: join, columns: []string{"count"}, values: [][]driver.Value{{int64(2)}}},
+		gogameSQLStep{contains: join, columns: []string{"id", "created", "num", "source_id"}, values: [][]driver.Value{{"used:1", now, int64(-1), int64(1)}, {"issued:1", now - 100, int64(1), int64(0)}}})
+	playerDB, playerScript := gogameTestDB(t, metadata("go_player"))
+	dd.manager, dd.db = managerDB, playerDB
 	q.Kind = "tickets"
 	q.RoomType = 0
 	value, err := dd.UserCenter(context.Background(), es, q)
@@ -180,5 +187,8 @@ func TestUserCenterTicketHistoryReadsExistingHoldingTimestamps(t *testing.T) {
 	}
 	if _, invented := logs[0]["lastNum"]; invented {
 		t.Fatal("unknown historical ticket balance was invented")
+	}
+	if len(managerScript.steps) != 0 || len(playerScript.steps) != 0 {
+		t.Fatal("ticket history did not read both database identities and query the manager DB")
 	}
 }
