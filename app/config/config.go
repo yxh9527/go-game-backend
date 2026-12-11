@@ -34,9 +34,10 @@ type RunConfig struct {
 		UserName string   `yaml:"username"`
 		Password string   `yaml:"password"`
 	} `yaml:"elastic"`
-	ServerIp   string `yaml:"server_ip"`
-	ServerPort int    `yaml:"server_port"`
-	Log        string `yaml:"log"`
+	ServerIp        string `yaml:"server_ip"`
+	ServerPort      int    `yaml:"server_port"`
+	MatchAdminToken string `yaml:"match_admin_token"`
+	Log             string `yaml:"log"`
 }
 
 type PoolItem struct {

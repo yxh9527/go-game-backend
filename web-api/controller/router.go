@@ -81,7 +81,7 @@ func CheckPermissions() gin.HandlerFunc {
 }
 
 // 初始化gin
-func NewRouter() *gin.Engine {
+func NewRouter(matchAdminToken ...string) *gin.Engine {
 	engine := gin.New()
 	engine.Use(ginzap.RecoveryWithZap(zap.L(), true))
 	g := engine
@@ -185,6 +185,10 @@ func NewRouter() *gin.Engine {
 	Register(g, "post", "/api/auth/v2/game/getControlCoefficientData", v2.GetControlCoefficientData, []ACCOUNT_TYPE{M})
 	Register(g, "post", "/api/auth/v2/game/saveControlCoefficientData", v2.SaveControlCoefficientData, []ACCOUNT_TYPE{M})
 	Register(g, "post", "/api/auth/v2/game/syncAllPool", v2.SyncAllPool, []ACCOUNT_TYPE{M})
-	registerMatchManagement(engine)
+	adminToken := ""
+	if len(matchAdminToken) > 0 {
+		adminToken = matchAdminToken[0]
+	}
+	registerMatchManagement(engine, adminToken)
 	return engine
 }

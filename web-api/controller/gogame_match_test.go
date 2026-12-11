@@ -2,6 +2,7 @@ package controller
 
 import (
 	"app/entity"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,6 @@ import (
 func TestMatchManagementUsesPlatformPermissionAndInternalCredential(t *testing.T) {
 	NewUrlPloy()
 	server := gin.New()
-	registerMatchManagement(server)
 	calls := make(chan struct{ path, token, agent, query string }, 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls <- struct{ path, token, agent, query string }{
@@ -27,8 +27,7 @@ func TestMatchManagementUsesPlatformPermissionAndInternalCredential(t *testing.T
 		w.Write([]byte(`{"code":409,"msg":"state changed"}`))
 	}))
 	defer upstream.Close()
-	t.Setenv("GOGAME_MATCH_INTERNAL_URL", upstream.URL)
-	t.Setenv("GOGAME_ADMIN_TOKEN", "fixture-service-token")
+	registerMatchManagement(server, "fixture-service-token", func(context.Context) (string, error) { return upstream.URL, nil })
 	login := func(role ACCOUNT_TYPE) string {
 		raw, err := json.Marshal(entity.LoginInfo{Id: 17, UserType: int32(role)})
 		if err != nil {

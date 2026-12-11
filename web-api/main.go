@@ -80,7 +80,7 @@ func run(cmd *cobra.Command, args []string) {
 	common.NewUrlPloy()
 	crontab.NewCrontab()
 
-	r := controller.NewRouter()
+	r := controller.NewRouter(rc.MatchAdminToken)
 	zap.L().Info("server started")
 	if err := r.Run(fmt.Sprintf(":%d", rc.ServerPort)); err != nil {
 		zap.L().Fatal("failed to start HTTP server", zap.Error(err))

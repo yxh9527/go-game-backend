@@ -2,17 +2,21 @@ package controller
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	. "web-api/common"
+	"web-api/dao"
 )
 
 const matchManagementPath = "/api/auth/v1/gogame-match"
@@ -30,15 +34,65 @@ var matchManagementClient = &http.Client{
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-func registerMatchManagement(router *gin.Engine) {
+func registerMatchManagement(router *gin.Engine, adminToken string, discover ...func(context.Context) (string, error)) {
 	route := matchManagementPath + "/*operation"
 	UrlPloys().SetPloy(route, []ACCOUNT_TYPE{M})
+	lookup := func(ctx context.Context) (string, error) {
+		redisDao := dao.RedisIns()
+		if redisDao == nil || redisDao.Client == nil {
+			return "", fmt.Errorf("redis unavailable")
+		}
+		return discoverMatchEndpoint(ctx, redisDao.Client)
+	}
+	if len(discover) > 0 {
+		lookup = discover[0]
+	}
 	for method := range matchManagementOperations {
-		router.Handle(method, route, CheckPermissions(), matchManagement)
+		router.Handle(method, route, CheckPermissions(), func(c *gin.Context) { matchManagement(c, adminToken, lookup) })
 	}
 }
 
-func matchManagement(c *gin.Context) {
+type matchEndpoint struct {
+	Name string `json:"name"`
+	Addr string `json:"addr"`
+	Port int    `json:"port"`
+}
+
+func discoverMatchEndpoint(ctx context.Context, redis redis.UniversalClient) (string, error) {
+	if redis == nil {
+		return "", fmt.Errorf("match registry unavailable")
+	}
+	var cursor uint64
+	var endpoints []matchEndpoint
+	for {
+		keys, next, err := redis.Scan(ctx, cursor, "/grpc/registry/go-match/go-match-*", 100).Result()
+		if err != nil {
+			return "", err
+		}
+		for _, key := range keys {
+			raw, err := redis.Get(ctx, key).Result()
+			if err != nil {
+				continue
+			}
+			var endpoint matchEndpoint
+			if json.Unmarshal([]byte(raw), &endpoint) != nil || endpoint.Name != "go-match" || endpoint.Addr == "" || endpoint.Port < 1 || endpoint.Port > 65535 {
+				continue
+			}
+			endpoints = append(endpoints, endpoint)
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	if len(endpoints) == 0 {
+		return "", fmt.Errorf("match service is not registered")
+	}
+	endpoint := endpoints[time.Now().UnixNano()%int64(len(endpoints))]
+	return "http://" + net.JoinHostPort(endpoint.Addr, strconv.Itoa(endpoint.Port)), nil
+}
+
+func matchManagement(c *gin.Context, adminToken string, lookup func(context.Context) (string, error)) {
 	c.Header("Cache-Control", "no-store")
 	fail := func(status int, message string) { c.JSON(status, gin.H{"code": status, "msg": message}) }
 	operation := c.Param("operation")
@@ -61,27 +115,23 @@ func matchManagement(c *gin.Context) {
 		return
 	}
 
-	target, err := url.Parse(os.Getenv("GOGAME_MATCH_INTERNAL_URL"))
-	token := os.Getenv("GOGAME_ADMIN_TOKEN")
-	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") ||
-		target.User != nil || target.RawQuery != "" || target.Fragment != "" || token == "" {
+	base, err := lookup(c.Request.Context())
+	if err != nil || adminToken == "" {
 		fail(http.StatusServiceUnavailable, "比赛管理服务未配置")
 		return
 	}
-	target.Path = strings.TrimRight(target.Path, "/") + "/internal/v1/management" + operation
-	target.RawPath = ""
 	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, matchManagementLimit))
 	if err != nil {
 		fail(http.StatusBadRequest, "无法读取比赛配置")
 		return
 	}
-	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, target.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, strings.TrimRight(base, "/")+"/internal/v1/management"+operation, bytes.NewReader(body))
 	if err != nil {
 		fail(http.StatusServiceUnavailable, "比赛管理服务地址无效")
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Admin-Token", token)
+	req.Header.Set("X-Admin-Token", adminToken)
 	if agent != "" {
 		req.Header.Set("X-Agent-Id", agent)
 	}
