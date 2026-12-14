@@ -199,6 +199,8 @@ func gogameNumber(value any) int64 {
 
 func (dd *DBDao) GogameCall(ctx context.Context, operation, payload string) (any, error) {
 	switch operation {
+	case "publishMatches":
+		return dd.gogamePublishMatches(ctx, payload)
 	case "smartTaskSave", "smartTaskList", "smartTaskControl", "smartTaskReadMany", "smartTaskBegin", "smartTaskResolve":
 		return dd.gogameSmartTask(ctx, operation, payload)
 	case "fairProofWrite", "fairProofRead":

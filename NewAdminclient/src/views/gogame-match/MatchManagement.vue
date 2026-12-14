@@ -1,7 +1,9 @@
 <template>
   <div class="gogame-match">
-    <h1>比赛管理</h1>
-    <site-agent-picker @change="selectAgent" />
+    <header class="match-page-header">
+      <div><h1>比赛管理</h1><p>比赛配置、盲注结构、奖励和排期</p></div>
+      <site-agent-picker @change="selectAgent" />
+    </header>
     <div ref="management" v-html="markup"></div>
   </div>
 </template>
@@ -28,6 +30,7 @@ export default {
       document: {
         getElementById: (id) => root.querySelector("#" + id),
         createElement: (tag) => document.createElement(tag),
+        createTextNode: (text) => document.createTextNode(text),
         get hidden() { return document.hidden; },
       },
       identity: () => ({ token: getToken() || "", agent: this.agentId ? String(this.agentId) : "" }),
@@ -64,19 +67,4 @@ export default {
 };
 </script>
 
-<style>
-.gogame-match section { background:white;padding:20px;border-radius:12px;margin:18px 0 }
-.gogame-match label { display:inline-block;margin:6px 14px 6px 0 }
-.gogame-match input, .gogame-match select, .gogame-match button, .gogame-match textarea { font:inherit;border:1px solid #cdd3dd;border-radius:5px;padding:8px }
-.gogame-match button { cursor:pointer;background:#fff;margin:3px }
-.gogame-match button:hover { background:#edf3ff }
-.gogame-match button:disabled { opacity:.5 }
-.gogame-match textarea { box-sizing:border-box;width:100%;min-height:200px;font:14px monospace }
-.gogame-match table { border-collapse:collapse;width:100%;margin-top:16px }
-.gogame-match td, .gogame-match th { padding:10px;text-align:left;border-bottom:1px solid #e8ebf0 }
-.gogame-match small { color:#647084 }
-.gogame-match #notice { white-space:pre-wrap;min-height:24px }
-.gogame-match #notice[data-error="true"] { color:#b42318 }
-.gogame-match .scroll { overflow:auto }
-.gogame-match .hide { display:none }
-</style>
+<style src="./management.css"></style>

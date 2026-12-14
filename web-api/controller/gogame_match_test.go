@@ -55,6 +55,8 @@ func TestMatchManagementUsesPlatformPermissionAndInternalCredential(t *testing.T
 		{"GET", "/matches", "", "7", http.StatusForbidden},
 		{"GET", "/matches", login(A), "7", http.StatusForbidden},
 		{"GET", "/matches", login(S), "7", http.StatusForbidden},
+		{"POST", "/publications/all-agents", login(A), "7", http.StatusForbidden},
+		{"POST", "/publications/all-agents", "", "7", http.StatusForbidden},
 		{"POST", "/internal/v1/tournament", platform, "7", http.StatusNotFound},
 		{"GET", "/matches", platform, "", http.StatusBadRequest},
 		{"GET", "/matches", platform, "-7", http.StatusBadRequest},
@@ -77,5 +79,19 @@ func TestMatchManagementUsesPlatformPermissionAndInternalCredential(t *testing.T
 		}
 	default:
 		t.Fatal("match request was not forwarded")
+	}
+}
+
+func TestMatchPublicationIgnoresBrowserTargets(t *testing.T) {
+	body, err := matchPublicationBody(context.Background(), []byte(`{"requestId":"publication-test-001","agents":[999],"match":{"championship_name":"all"}}`), func(context.Context) ([]int64, error) { return []int64{11, 22}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Agents    []int64 `json:"agents"`
+		RequestId string  `json:"requestId"`
+	}
+	if json.Unmarshal(body, &out) != nil || len(out.Agents) != 2 || out.Agents[0] != 11 || out.Agents[1] != 22 {
+		t.Fatalf("invalid targets %s", body)
 	}
 }

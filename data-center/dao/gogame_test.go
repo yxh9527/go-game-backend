@@ -20,6 +20,7 @@ import (
 )
 
 type gogameSQLStep struct {
+	insertID int64
 	contains string
 	columns  []string
 	values   [][]driver.Value
@@ -74,10 +75,18 @@ func (c *gogameSQLConn) QueryContext(_ context.Context, query string, args []dri
 }
 func (c *gogameSQLConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	step := c.step(query, args)
+	if step.insertID > 0 {
+		return gogameInsertTestResult(step.insertID), step.err
+	}
 	return driver.RowsAffected(1), step.err
 }
-func (r *gogameSQLRows) Columns() []string { return r.columns }
-func (r *gogameSQLRows) Close() error      { return nil }
+
+type gogameInsertTestResult int64
+
+func (r gogameInsertTestResult) LastInsertId() (int64, error) { return int64(r), nil }
+func (r gogameInsertTestResult) RowsAffected() (int64, error) { return 1, nil }
+func (r *gogameSQLRows) Columns() []string                    { return r.columns }
+func (r *gogameSQLRows) Close() error                         { return nil }
 func (r *gogameSQLRows) Next(values []driver.Value) error {
 	if len(r.values) == 0 {
 		return io.EOF

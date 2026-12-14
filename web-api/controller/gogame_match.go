@@ -13,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"app/tables/manager"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 	. "web-api/common"
 	"web-api/dao"
 )
@@ -24,7 +26,7 @@ const matchManagementLimit = 2 << 20
 
 var matchManagementOperations = map[string]*regexp.Regexp{
 	http.MethodGet:    regexp.MustCompile(`^/(matches(/[1-9][0-9]*(/runtime)?)?|schedules|tickets|ticket-rates|awards|blinds)$`),
-	http.MethodPost:   regexp.MustCompile(`^/(matches(/[1-9][0-9]*/(terminate|archive))?|schedules|tickets(/[1-9][0-9]*/issue)?|awards|blinds)$`),
+	http.MethodPost:   regexp.MustCompile(`^/(publications/all-agents|matches(/[1-9][0-9]*/(terminate|archive))?|schedules|tickets(/[1-9][0-9]*/issue)?|awards|blinds)$`),
 	http.MethodPut:    regexp.MustCompile(`^/(matches/[1-9][0-9]*(/(state|pause))?|schedules/[1-9][0-9]*|tickets/[1-9][0-9]*|ticket-rates|awards/[1-9][0-9]*|blinds/[1-9][0-9]*)$`),
 	http.MethodDelete: regexp.MustCompile(`^/(matches|tickets|blinds)/[1-9][0-9]*$`),
 }
@@ -32,6 +34,16 @@ var matchManagementOperations = map[string]*regexp.Regexp{
 var matchManagementClient = &http.Client{
 	Timeout:       25 * time.Second,
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// Resolve the complete platform list server-side; browser agent IDs are never trusted.
+func matchPublicationAgents(ctx context.Context) ([]int64, error) {
+	if dao.Mysql() == nil || dao.Mysql().Manager == nil {
+		return nil, fmt.Errorf("代理数据库未就绪")
+	}
+	var ids []int64
+	err := dao.Mysql().Manager.WithContext(ctx).Model(&manager.Agent{}).Where("id > 0").Order("id").Pluck("id", &ids).Error
+	return ids, err
 }
 
 func registerMatchManagement(router *gin.Engine, adminToken string, discover ...func(context.Context) (string, error)) {
@@ -117,6 +129,8 @@ func matchManagement(c *gin.Context, adminToken string, lookup func(context.Cont
 
 	base, err := lookup(c.Request.Context())
 	if err != nil || adminToken == "" {
+		zap.L().Error("match management service unavailable", zap.String("operation", operation),
+			zap.Bool("admin_token_configured", adminToken != ""), zap.Error(err))
 		fail(http.StatusServiceUnavailable, "比赛管理服务未配置")
 		return
 	}
@@ -124,6 +138,14 @@ func matchManagement(c *gin.Context, adminToken string, lookup func(context.Cont
 	if err != nil {
 		fail(http.StatusBadRequest, "无法读取比赛配置")
 		return
+	}
+	if operation == "/publications/all-agents" {
+		body, err = matchPublicationBody(c.Request.Context(), body, matchPublicationAgents)
+		if err != nil {
+			fail(http.StatusBadRequest, err.Error())
+			return
+		}
+		agent = ""
 	}
 	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, strings.TrimRight(base, "/")+"/internal/v1/management"+operation, bytes.NewReader(body))
 	if err != nil {
@@ -135,16 +157,45 @@ func matchManagement(c *gin.Context, adminToken string, lookup func(context.Cont
 	if agent != "" {
 		req.Header.Set("X-Agent-Id", agent)
 	}
+	started := time.Now()
+	logger := zap.L().With(zap.String("method", req.Method), zap.String("operation", operation), zap.String("upstream", req.URL.Host))
 	reply, err := matchManagementClient.Do(req)
 	if err != nil {
+		logger.Error("match management upstream request failed", zap.Duration("elapsed", time.Since(started)), zap.Error(err))
 		fail(http.StatusBadGateway, "比赛服务未响应，请刷新确认操作结果")
 		return
 	}
 	defer reply.Body.Close()
 	result, err := io.ReadAll(io.LimitReader(reply.Body, matchManagementLimit+1))
-	if err != nil || len(result) > matchManagementLimit || !strings.HasPrefix(reply.Header.Get("Content-Type"), "application/json") {
+	isJSON := strings.HasPrefix(reply.Header.Get("Content-Type"), "application/json")
+	if err != nil || len(result) > matchManagementLimit || !isJSON {
+		logger.Error("match management upstream response invalid", zap.Int("upstream_status", reply.StatusCode),
+			zap.Bool("json_content_type", isJSON), zap.Bool("response_too_large", len(result) > matchManagementLimit),
+			zap.Duration("elapsed", time.Since(started)), zap.Error(err))
 		fail(http.StatusBadGateway, "比赛服务返回无效")
 		return
 	}
+	if reply.StatusCode >= http.StatusInternalServerError {
+		logger.Error("match management upstream returned an error", zap.Int("upstream_status", reply.StatusCode), zap.Duration("elapsed", time.Since(started)))
+	}
 	c.Data(reply.StatusCode, "application/json; charset=utf-8", result)
+}
+
+func matchPublicationBody(ctx context.Context, body []byte, agents func(context.Context) ([]int64, error)) ([]byte, error) {
+	var input struct {
+		RequestId string                     `json:"requestId"`
+		Match     map[string]json.RawMessage `json:"match"`
+	}
+	if json.Unmarshal(body, &input) != nil || !regexp.MustCompile(`^[A-Za-z0-9_-]{16,80}$`).MatchString(input.RequestId) || input.Match == nil {
+		return nil, fmt.Errorf("无效的批量比赛配置或发布编号")
+	}
+	ids, err := agents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		RequestId string                     `json:"requestId"`
+		Match     map[string]json.RawMessage `json:"match"`
+		Agents    []int64                    `json:"agents"`
+	}{input.RequestId, input.Match, ids})
 }

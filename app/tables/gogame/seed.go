@@ -19,6 +19,7 @@ func ManagerModels() []any {
 		&MatchSchedule{},
 		&MatchOccurrence{},
 		&MatchRuntime{},
+		&MatchPublication{},
 		&FairProof{},
 		&SmartTask{},
 		&RoomConfig{},

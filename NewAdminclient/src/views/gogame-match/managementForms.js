@@ -1,3 +1,6 @@
+import { mountBlindEditor, mountAwardEditor, readVisualConfig, resetVisualConfig } from "./visualEditors";
+import { renderMetrics, renderRuntimeDetails } from "./managementDetails";
+
 export function createAdminFields({ document, getMetadata }) {
     const fieldDefs = [
         ["championship_name", "比赛名称", "text"],
@@ -54,12 +57,21 @@ export function createAdminFields({ document, getMetadata }) {
     }
     function buildMatchFields(container, row, forSchedule = false) {
         container.replaceChildren();
+        let section;
+        const groups = { championship_name: "基本信息", min_player: "人数与比赛积分", register_gold: "报名费用与门票", blinds_id: "盲注与奖励", delay_register_level: "报名与复活规则" };
         for (const [key, label, type, min] of fieldDefs) {
             if (forSchedule && key === "start_time")
                 continue;
+            if (groups[key]) {
+                section = document.createElement("fieldset");
+                const legend = document.createElement("legend");
+                legend.textContent = groups[key];
+                section.append(legend);
+                container.append(section);
+            }
             let input;
             if (["tickets", "blinds", "awards"].includes(type)) {
-                input = inputField(container, key, label, "select");
+                input = inputField(section, key, label, "select");
                 const rows = (getMetadata()[type] || []).filter((row) => !row.disabled), options = [{ id: 0, name: "不选择" }, ...rows];
                 if (row[key] && !options.some((r) => Number(r.id) === Number(row[key])))
                     options.push({ id: Number(row[key]), name: "ID " + row[key] });
@@ -74,7 +86,7 @@ export function createAdminFields({ document, getMetadata }) {
                 input.dataset.numeric = "true";
             }
             else
-                input = inputField(container, key, label, type, row[key] ??
+                input = inputField(section, key, label, type, row[key] ??
                     (type === "check"
                         ? key === "force_show_card"
                             ? 1
@@ -124,7 +136,7 @@ export function createAdminFields({ document, getMetadata }) {
 export const managementMarkup = String.raw `
 <section id="operations" class="hide"><h2>排期与模板</h2>
 <label>管理项目 <select id="operationKind"><option value="schedules">比赛排期</option><option value="tickets">门票种类</option><option value="ticket-rates">门票兑换比例</option><option value="awards">奖励模板</option></select></label><button id="newOperation">新增</button><p id="operationHint"></p><div class="scroll"><table><thead id="operationHead"></thead><tbody id="operationRows"></tbody></table></div>
-<form id="operationEditor" class="hide"><h3 id="operationTitle"></h3><div id="operationFields"></div><div id="scheduleMatchFields"></div><details><summary>奖励／排期高级配置</summary><textarea id="operationData" aria-label="模板配置 JSON"></textarea></details><button type="submit">保存</button><button type="button" id="closeOperation">关闭</button></form></section>`;
+<form id="operationEditor" class="hide"><h3 id="operationTitle"></h3><div id="operationFields"></div><div id="scheduleMatchFields"></div><textarea id="operationData" hidden></textarea><div class="editor-actions"><button type="submit">保存配置</button><button type="button" id="closeOperation">关闭</button></div></form></section>`;
 export function createAdminMatchEditor({ state, adminRequests, api, el, setEditorLoading, buildMatchFields, mergeFields, cleanMatch, }) {
     async function fetchMetadata() {
         const scope = adminRequests.sync(), version = ++state.metadataVersion;
@@ -136,6 +148,7 @@ export function createAdminMatchEditor({ state, adminRequests, api, el, setEdito
             results[i].status === "fulfilled"
                 ? results[i].value
                 : []));
+        return state.metadata;
     }
     async function openMatch(row) {
         const scope = adminRequests.sync(), version = ++state.matchEditorVersion;
@@ -143,6 +156,10 @@ export function createAdminMatchEditor({ state, adminRequests, api, el, setEdito
         el("matchFields").replaceChildren();
         el("matchTitle").textContent = "正在加载比赛配置…";
         state.matchId = Number(row.id || 0);
+        el("publicationFields").hidden = Boolean(state.matchId);
+        el("publicationScope").value = row.publishAll ? "all" : "agent";
+        el("publicationResult").replaceChildren();
+        el("matchEditor").dataset.publicationId = "";
         state.originalMatch = structuredClone(row);
         el("matchData").value = JSON.stringify(row, null, 2);
         el("matchEditor").classList.remove("hide");
@@ -167,6 +184,7 @@ export function createAdminOperationEditor({ state, adminRequests, el, setEditor
         const scope = adminRequests.sync(), version = ++state.operationEditorVersion;
         setEditorLoading(el("operationEditor"), true);
         el("operationData").value = "";
+        resetVisualConfig(el("operationData"));
         state.issueRequest = null;
         const kind = el("operationKind").value;
         state.operationId = Number(row.id || 0);
@@ -174,8 +192,8 @@ export function createAdminOperationEditor({ state, adminRequests, el, setEditor
         el("operationEditor").classList.remove("hide");
         el("operationFields").replaceChildren();
         el("scheduleMatchFields").replaceChildren();
-        el("operationTitle").textContent = (state.operationId ? "编辑" : "新增") + " " + kind;
-        let data = { ...row };
+        el("operationTitle").textContent = (state.operationId ? "编辑" : "新增") + " · " + ({ schedules: "比赛排期", tickets: "门票种类", "ticket-rates": "门票兑换比例", awards: "奖励模板" })[kind];
+        let data = { ...row }, awardTickets = [];
         if (kind === "schedules") {
             data = {
                 schedule_kind: "daily",
@@ -199,11 +217,20 @@ export function createAdminOperationEditor({ state, adminRequests, el, setEditor
             input.dataset.initial = input.value;
             for (const [key, label, type] of [
                 ["timezone", "运营时区", "text"],
-                ["daily_time", "每日开赛时间 HH:mm", "text"],
+                ["daily_time", "每日开赛时间", "time"],
                 ["start_time", "定时开赛（本机时区）", "date"],
                 ["enabled", "启用", "check"],
             ])
                 inputField(el("operationFields"), key, label, type, data[key]);
+            const updateScheduleFields = () => {
+                for (const field of el("operationFields").querySelectorAll("[data-field]")) {
+                    if (["daily_time", "start_time"].includes(field.dataset.field)) {
+                        field.parentElement.hidden = field.dataset.field === "daily_time" ? input.value !== "daily" : input.value !== "once";
+                    }
+                }
+            };
+            input.onchange = updateScheduleFields;
+            updateScheduleFields();
             const template = row.payload
                 ? JSON.parse(row.payload)
                 : {
@@ -248,15 +275,17 @@ export function createAdminOperationEditor({ state, adminRequests, el, setEditor
         else {
             data = { name: "", detail: [], ...row };
             inputField(el("operationFields"), "name", "奖励模板名称", "text", data.name);
-            const label = document.createElement("p");
-            label.textContent =
-                "奖励明细在高级配置 detail 中填写：每名次 items 可包含 money（带币种）及 ticket（带门票 ID），金额使用最小积分单位。";
-            el("operationFields").append(label);
+            const metadata = await fetchMetadata();
+            awardTickets = metadata.tickets;
+            adminRequests.assertScope(scope);
+            if (version !== state.operationEditorVersion) throw adminRequests.stale();
         }
         el("operationData").value = JSON.stringify(data, null, 2);
+        if (kind === "awards") mountAwardEditor(document, el("operationFields"), el("operationData"), awardTickets);
         setEditorLoading(el("operationEditor"), false);
     }
     function openIssue(row) {
+        resetVisualConfig(el("operationData"));
         state.operationEditorVersion++;
         setEditorLoading(el("operationEditor"), false);
         const parent = el("operationFields");
@@ -286,7 +315,7 @@ export function createAdminOperationSubmissions({ state, adminRequests, el, subm
         e.preventDefault();
         submitForm(el("operationEditor"), async () => {
             const scope = adminRequests.sync(), version = state.operationEditorVersion, id = state.operationId;
-            const kind = el("operationKind").value, data = mergeFields(el("operationFields"), JSON.parse(el("operationData").value));
+            const kind = el("operationKind").value, data = mergeFields(el("operationFields"), readVisualConfig(el("operationData")));
             if (kind === "schedules") {
                 data.match = cleanMatch(mergeFields(el("scheduleMatchFields"), data.match));
                 delete data.match.state;
@@ -328,7 +357,7 @@ export function createAdminOperationSubmissions({ state, adminRequests, el, subm
     };
     return { saveOperation, submitOperation };
 }
-export function createAdminMatchEvents({ state, el, adminRequests, submitForm, editorRequest, run, openMatch, readMatchFields, load, }) {
+export function createAdminMatchEvents({ state, el, adminRequests, submitForm, editorRequest, run, openMatch, readMatchFields, load, confirm, }) {
     const newBlind = () => {
         state.blindEditorVersion++;
         state.blindId = 0;
@@ -337,12 +366,13 @@ export function createAdminMatchEvents({ state, el, adminRequests, submitForm, e
             { level: 1, min: 10, max: 20, bet: 0, interval: 300, type: 1 },
             { level: 2, min: 20, max: 40, bet: 0, interval: 0, type: 1 },
         ], null, 2);
+        mountBlindEditor(el("blindData").ownerDocument, el("blindData"));
         el("blindEditor").classList.remove("hide");
     };
     const submitBlind = (e) => {
         e.preventDefault();
         submitForm(el("blindEditor"), async () => {
-            const scope = adminRequests.sync(), version = state.blindEditorVersion, id = state.blindId, data = { name: el("blindName").value, data: JSON.parse(el("blindData").value) };
+            const scope = adminRequests.sync(), version = state.blindEditorVersion, id = state.blindId, data = { name: el("blindName").value, data: readVisualConfig(el("blindData")) };
             const check = () => {
                 adminRequests.assertScope(scope);
                 if (version !== state.blindEditorVersion)
@@ -374,6 +404,27 @@ export function createAdminMatchEvents({ state, el, adminRequests, submitForm, e
                 if (version !== state.matchEditorVersion)
                     throw adminRequests.stale();
             };
+            if (!id && el("publicationScope").value === "all") {
+                const form = el("matchEditor");
+                if (!form.dataset.publicationId) {
+                    if (!confirm("确认按当前配置向所有现有代理发布比赛并开放报名？每个代理将获得独立比赛。")) return;
+                    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+                    form.dataset.publicationId = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+                }
+                const result = await editorRequest(check, "/publications/all-agents", "POST", { requestId: form.dataset.publicationId, match: data });
+                const root = el("publicationResult");
+                root.replaceChildren();
+                const title = root.ownerDocument.createElement("p");
+                title.textContent = "已为 " + result.total + " 个代理创建比赛并开放报名。发布编号：" + result.requestId;
+                root.append(title);
+                for (const item of result.results) {
+                    const line = root.ownerDocument.createElement("p");
+                    line.textContent = "代理 " + item.agentId + " → 比赛 #" + item.matchId + (item.synchronized ? " · 已创建并发布同步消息" : " · 已创建，等待同步，可按原配置再次保存重试同步");
+                    root.append(line);
+                }
+                await load();
+                return;
+            }
             await editorRequest(check, "/matches" + (id ? "/" + id : ""), id ? "PUT" : "POST", data);
             el("matchEditor").classList.add("hide");
             await load();
@@ -530,6 +581,8 @@ export function createAdminNavigation({ state, adminRefresh, el, notice, run, lo
             "operationRows",
             "operationHead",
             "financeDetails",
+            "runtimeDetails",
+            "matchSummary",
             "matchFields",
             "operationFields",
             "scheduleMatchFields",
@@ -537,6 +590,7 @@ export function createAdminNavigation({ state, adminRefresh, el, notice, run, lo
             el(id).replaceChildren();
         for (const id of ["matchEditor", "blindEditor", "operationEditor"])
             el(id).classList.add("hide");
+        el("runtimeDetails").classList.add("hide");
         for (const id of ["matchData", "blindData", "operationData"])
             el(id).value = "";
         notice("管理身份已变更，请刷新后继续。");
@@ -547,6 +601,10 @@ export function createAdminNavigation({ state, adminRefresh, el, notice, run, lo
         el("matches").classList.toggle("hide", next !== "matches");
         el("blinds").classList.toggle("hide", next !== "blinds");
         el("operations").classList.toggle("hide", next !== "operations");
+        for (const [id, tab] of [["matchesTab", "matches"], ["blindsTab", "blinds"], ["operationsTab", "operations"]]) {
+            el(id).classList.toggle("is-active", next === tab);
+            el(id).setAttribute("aria-selected", String(next === tab));
+        }
         run(load);
     }
     const changeOperationKind = () => {
@@ -564,6 +622,7 @@ export function createAdminNavigation({ state, adminRefresh, el, notice, run, lo
     return { resetAdminIdentity, switchTab, changeOperationKind, newOperation, closeOperation };
 }
 export function createAdminLists({ state: pageState, states, document, el, adminRequests, adminRefresh, viewRequest, api, button, cell, notice, confirm, prompt, openMatch, openOperation, openIssue, }) {
+    let runtimeVersion = 0;
     function matchView(m) {
         const a = m.admin || {}, at = Date.now() + pageState.serverOffset, c = m.tournament_clock || {}, paused = c.pauseRequested || a.pause?.paused;
         const late = a.lateOpen &&
@@ -598,8 +657,20 @@ export function createAdminLists({ state: pageState, states, document, el, admin
     }
     function renderMatches() {
         el("matchRows").replaceChildren();
+        el("matchSummary").replaceChildren();
+        const visible = pageState.matches.filter(m => !m.admin?.archived);
+        renderMetrics(document, el("matchSummary"), [
+            ["未归档比赛", visible.length],
+            ["报名中", visible.filter(m => Number(m.state) === 1 || matchView(m).late).length],
+            ["进行中", visible.filter(m => Number(m.state) === 2).length],
+            ["暂停／待暂停", visible.filter(m => matchView(m).paused).length],
+            ["资金待处理", visible.reduce((sum, m) => sum + Number(m.admin?.paymentsPending || 0) + Number(m.admin?.refundsPending || 0) + Number(m.admin?.prizesPending || 0), 0)],
+        ]);
+        const search = el("matchSearch").value.trim().toLowerCase();
+        let count = 0;
         for (const m of pageState.matches) {
             const view = matchView(m), filter = el("stateFilter").value, a = m.admin || {};
+            if (search && !(String(m.id) + " " + m.championship_name).toLowerCase().includes(search)) continue;
             if ((a.archived && !el("showArchived").checked) ||
                 (el("pendingOnly").checked && !(a.refundsPending || a.prizesPending || a.paymentsPending)))
                 continue;
@@ -611,14 +682,34 @@ export function createAdminLists({ state: pageState, states, document, el, admin
                 continue;
             const tr = document.createElement("tr");
             cell(tr, m.id);
-            cell(tr, m.championship_name + (a.archived ? "（已归档）" : ""));
-            cell(tr, view.state);
+            const name = cell(tr, m.championship_name + (a.archived ? "（已归档）" : ""));
+            const terms = document.createElement("small");
+            terms.className = "cell-detail";
+            terms.textContent = "报名 " + (m.register_gold || 0) + " + 服务费 " + (m.service_gold || 0) + " " + (m.currency || "CNY") + " · 初始积分 " + (m.init_point || 0);
+            name.append(terms);
+            const status = cell(tr, "");
+            const badge = document.createElement("span");
+            badge.className = "state-badge state-" + (view.paused ? "paused" : Number(m.state));
+            badge.textContent = view.state;
+            status.append(badge);
             cell(tr, view.window);
-            cell(tr, m.start_time ? new Date(Number(m.start_time)).toLocaleString() : "未设置");
-            cell(tr, (m.current_player || 0) + " / " + (m.max_player || "不限"));
-            cell(tr, "待退款 " + (a.refundsPending || 0) + "；待派奖 " + (a.prizesPending || 0));
+            const clockCell = cell(tr, m.start_time ? new Date(Number(m.start_time)).toLocaleString() : "未设置");
+            const clock = document.createElement("small");
+            clock.className = "cell-detail";
+            clock.textContent = "盲注级别 " + (m.tournament_clock?.currentBlindLv ?? "—") + " · 大盲 " + (m.tournament_clock?.bigBlind ?? m.big_blind ?? "—");
+            clockCell.append(clock);
+            cell(tr, "报名 " + (m.current_player || 0) + " / " + (m.max_player || "不限") + " · 存活 " + (m.current_live_player ?? "—"));
+            cell(tr, "待扣款 " + (a.paymentsPending || 0) + " / 待退款 " + (a.refundsPending || 0) + " / 待派奖 " + (a.prizesPending || 0));
             const actions = cell(tr, "");
             actions.append(button("查看 / 编辑", async () => openMatch(m)));
+            actions.append(button("复制到所有代理", async () => {
+                const copy = structuredClone(m);
+                for (const key of ["id", "agent_id", "admin", "tournament_clock", "current_player", "current_live_player", "create_time", "update_time", "end_time"])
+                    delete copy[key];
+                copy.state = 0;
+                copy.publishAll = true;
+                await openMatch(copy);
+            }));
             if (Number(m.state) === 0)
                 actions.append(button("开放报名", async () => {
                     await api("/matches/" + m.id + "/state", "PUT", { state: 1 });
@@ -657,10 +748,23 @@ export function createAdminLists({ state: pageState, states, document, el, admin
                     await load();
                 }));
             actions.append(button("资金进度", async () => showFinance(m)), button("运行详情", async () => {
+                const scope = adminRequests.sync(), version = ++runtimeVersion;
                 const info = await api("/matches/" + m.id + "/runtime");
-                notice(JSON.stringify(info, null, 2));
+                adminRequests.assertScope(scope);
+                if (version !== runtimeVersion || pageState.tab !== "matches") return;
+                renderRuntimeDetails(document, el("runtimeDetails"), info, () => {
+                    runtimeVersion++;
+                    el("runtimeDetails").classList.add("hide");
+                });
             }));
             el("matchRows").append(tr);
+            count++;
+        }
+        if (!count) {
+            const row = document.createElement("tr"), empty = cell(row, "暂无符合条件的比赛，请调整筛选条件或新建比赛。");
+            empty.colSpan = 8;
+            empty.className = "empty-state";
+            el("matchRows").append(row);
         }
     }
     function renderBlinds() {
@@ -681,6 +785,7 @@ export function createAdminLists({ state: pageState, states, document, el, admin
                 pageState.blindId = b.id;
                 el("blindName").value = b.name;
                 el("blindData").value = JSON.stringify(data, null, 2);
+                mountBlindEditor(document, el("blindData"));
                 el("blindEditor").classList.remove("hide");
             }), button("删除", async () => {
                 if (!confirm("确认删除盲注模板？已被引用的模板不能删除。"))
@@ -720,19 +825,7 @@ export function createAdminLists({ state: pageState, states, document, el, admin
         const title = document.createElement("h3");
         title.textContent = "比赛 " + m.id + " 资金处理";
         root.append(title);
-        const info = document.createElement("p");
-        info.textContent =
-            "待扣款 " +
-                (a.paymentsPending || 0) +
-                "；待退款 " +
-                (a.refundsPending || 0) +
-                "；退款完成 " +
-                (a.refundsCompleted || 0) +
-                "；待派奖 " +
-                (a.prizesPending || 0) +
-                "；派奖完成 " +
-                (a.prizesPaid || 0);
-        root.append(info);
+        renderMetrics(document, root, [["待扣款", a.paymentsPending || 0], ["待退款", a.refundsPending || 0], ["已退款", a.refundsCompleted || 0], ["待派奖", a.prizesPending || 0], ["已派奖", a.prizesPaid || 0]]);
         if (a.cancelReason) {
             const reason = document.createElement("p");
             reason.textContent = "取消／作废原因：" + a.cancelReason;
@@ -1033,7 +1126,9 @@ export function startAdminPage({ document, identity, apiBase, fetch, crypto, set
     el("blindsTab").onclick = () => switchTab("blinds");
     el("refresh").onclick = () => run(load);
     el("stateFilter").onchange = renderMatches;
+    el("matchSearch").oninput = renderMatches;
     const matchEditorEvents = createAdminMatchEvents({
+        confirm,
         state: {
             get blindEditorVersion() {
                 return blindEditorVersion;
@@ -1075,7 +1170,7 @@ export function startAdminPage({ document, identity, apiBase, fetch, crypto, set
     el("matchEditor").onsubmit = matchEditorEvents.submitMatch;
     el("closeBlind").onclick = matchEditorEvents.closeBlind;
     el("closeMatch").onclick = matchEditorEvents.closeMatch;
-    notice("输入管理凭证和代理 ID 后点击刷新。");
+    notice("请选择站点与代理以读取比赛。");
     let originalMatch = {}, operations = [], operationId = 0, originalOperation = {}, metadata = {
         tickets: [],
         blinds: [],
