@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
-	"strconv"
 	"time"
 )
 
@@ -110,13 +109,14 @@ func settlementReportBatch(round *financeRound) ([]*entity.CacheRecordsReq, erro
 	return reports, nil
 }
 
-// Use the round number frozen in the original finished game record.
+// Use the same room and inning identity as the completed game replay.
 func gameSettlementRoundNumber(row *entity.CacheRecordsReq, round *financeRound) string {
 	if round.Scratch != nil {
 		return round.Scratch.Serial
 	}
 	var log struct {
 		Report struct {
+			RoomID   int64  `json:"roomId"`
 			Inning   int64  `json:"inning"`
 			AgentID  uint32 `json:"agentId"`
 			UserID   uint32 `json:"userId"`
@@ -127,10 +127,11 @@ func gameSettlementRoundNumber(row *entity.CacheRecordsReq, round *financeRound)
 		return ""
 	}
 	report := log.Report
-	if report.Inning < 1 || report.Inning > 9007199254740991 || report.AgentID != row.AgentId || report.UserID != row.UserId || report.Currency != row.Currency {
+	if report.RoomID < 1 || report.RoomID > 9007199254740991 ||
+		report.Inning < 1 || report.Inning > 9007199254740991 || report.AgentID != row.AgentId || report.UserID != row.UserId || report.Currency != row.Currency {
 		return ""
 	}
-	return strconv.FormatInt(report.Inning, 10)
+	return fmt.Sprintf("%d-%d", report.RoomID, report.Inning)
 }
 
 // Use only the already existing final round snapshots. No wallet, balance
