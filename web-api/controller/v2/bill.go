@@ -1,4 +1,4 @@
-﻿package v2
+package v2
 
 import (
 	"app/entity"
@@ -6,49 +6,120 @@ import (
 	"app/esindex"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"web-api/common"
 	"web-api/dao"
 
 	"github.com/gin-gonic/gin"
 	"github.com/olivere/elastic/v7"
+	"go.uber.org/zap"
 )
+
+var publicBillRound = regexp.MustCompile(`^[1-9][0-9]{0,15}-[1-9][0-9]{0,15}$`)
+
+func billRoundFilter(ctx context.Context, es *elastic.Client, number string, account []elastic.Query) (elastic.Query, error) {
+	direct := elastic.NewMatchPhraseQuery("roundId", number)
+	if !publicBillRound.MatchString(number) || len(account) == 0 {
+		return direct, nil
+	}
+
+	// Public round IDs belong to settlement documents. Flowing water retains
+	// the original financial round ID for deduplication and reconciliation.
+	query := elastic.NewBoolQuery().Filter(account...).Filter(elastic.NewBoolQuery().Should(
+		elastic.NewTermQuery("roundID.keyword", number),
+		elastic.NewMatchPhraseQuery("roundID", number),
+	).MinimumNumberShouldMatch(1))
+	const limit = 1000
+	result, err := es.Search().Index(esindex.Settlement()).Query(query).
+		FetchSourceContext(elastic.NewFetchSourceContext(true).Include("roundID", "financialRoundID")).
+		Size(limit).TrackTotalHits(true).Do(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil || result.Hits == nil || result.Hits.TotalHits == nil || result.Hits.TotalHits.Value > limit {
+		return nil, errors.New("settlement round lookup incomplete")
+	}
+	filter := elastic.NewBoolQuery().Should(direct).MinimumNumberShouldMatch(1)
+	seen := map[string]bool{number: true}
+	for _, hit := range result.Hits.Hits {
+		var row view.Settlement
+		if err := json.Unmarshal(hit.Source, &row); err != nil {
+			return nil, err
+		}
+		if row.OfficeNumber != number || row.FinancialRoundID == "" || seen[row.FinancialRoundID] {
+			continue
+		}
+		seen[row.FinancialRoundID] = true
+		filter.Should(elastic.NewMatchPhraseQuery("roundId", row.FinancialRoundID))
+	}
+	return filter, nil
+}
 
 // 流水列表
 func BillList(ctx *gin.Context) {
+	billList(ctx, dao.Es())
+}
+
+func billList(ctx *gin.Context, es *elastic.Client) {
 	startTime, errStart := strconv.ParseInt(ctx.Query("startTime"), 10, 0)
 	endTime, errEnd := strconv.ParseInt(ctx.Query("endTime"), 10, 0)
 	symbol := ctx.Query("symbol")
 	userId, errUserId := strconv.ParseInt(ctx.Query("userId"), 10, 0)
-	officeNumber := ctx.Query("officeNumber")
+	officeNumber := strings.TrimSpace(ctx.Query("officeNumber"))
 	page, _ := strconv.Atoi(ctx.Query("page"))
 	pageSize, _ := strconv.Atoi(ctx.Query("pageSize"))
 	if pageSize <= 0 {
 		pageSize = 30
+	}
+	if page < 1 {
+		page = 1
 	}
 	offset := (page - 1) * pageSize
 	querys := make([]elastic.Query, 0)
 	if symbol != "" {
 		querys = append(querys, elastic.NewTermQuery("symbol", symbol))
 	}
-	if errUserId == nil {
-		querys = append(querys, elastic.NewTermQuery("userId", userId))
+	account := make([]elastic.Query, 0, 2)
+	if errUserId == nil && userId > 0 {
+		account = append(account, elastic.NewTermQuery("userId", userId))
 	}
+	agentId := ctx.GetInt64("agentId")
+	if agentId <= 0 {
+		agentId, _ = strconv.ParseInt(ctx.Query("agentId"), 10, 64)
+	}
+	if agentId > 0 {
+		account = append(account, elastic.NewTermQuery("agentId", agentId))
+	}
+	querys = append(querys, account...)
 	if errStart == nil && errEnd == nil {
 		querys = append(querys, elastic.NewRangeQuery("createTime").Gte(startTime).Lt(endTime))
 	}
 	if officeNumber != "" {
-		querys = append(querys, elastic.NewMatchPhraseQuery("roundId", officeNumber))
+		filter, err := billRoundFilter(ctx.Request.Context(), es, officeNumber, account)
+		if err != nil {
+			zap.L().Error("Resolve bill round ID failed", zap.Error(err))
+			ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusServiceUnavailable, Msg: "流水局号查询失败"})
+			return
+		}
+		querys = append(querys, filter)
 	}
 	boolQuery := elastic.NewBoolQuery().Must(querys...)
-	resp, _ := dao.Es().Search().Index(esindex.FlowingWater()).
+	resp, err := es.Search().Index(esindex.FlowingWater()).
 		Query(boolQuery).
 		Pretty(true).
 		Size(pageSize).
 		From(offset).
 		Sort("createTime", false).
-		Do(context.Background())
+		Do(ctx.Request.Context())
+	if err != nil || resp == nil || resp.Hits == nil || resp.Hits.TotalHits == nil {
+		zap.L().Error("Query player bills failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusServiceUnavailable, Msg: "流水查询失败"})
+		return
+	}
 	bills := make([]*view.Bill, 0)
 	for _, v := range resp.Hits.Hits {
 		b, _ := v.Source.MarshalJSON()
