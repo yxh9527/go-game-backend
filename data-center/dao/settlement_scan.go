@@ -15,7 +15,7 @@ const settlementScanBytes = 24 * 1024 * 1024
 // avoids the ES result-window limit without building another index or cache.
 // The original time range is fixed by the caller for the whole request.
 func (es *ESDao) scanSettlementDocuments(parent context.Context, filter elastic.Query, visit func(*elastic.SearchHit) (bool, error)) error {
-	source := elastic.NewFetchSourceContext(true).Include("userId", "agentId", "gameId", "currency", "complete", "playedDate", "hash", "roundID", "bet", "win", "balance", "log")
+	source := elastic.NewFetchSourceContext(true).Include("userId", "agentId", "gameId", "currency", "complete", "playedDate", "hash", "roundID", "financialRoundID", "bet", "win", "balance", "log")
 	return es.scanHistoryDocuments(parent, esindex.Settlement(), filter, "playedDate", "hash.keyword", source, visit)
 }
 

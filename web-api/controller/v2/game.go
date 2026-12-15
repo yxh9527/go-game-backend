@@ -209,7 +209,10 @@ func QueryOrder(ctx *gin.Context) {
 		querys = append(querys, elastic.NewMatchQuery("nickName", account))
 	}
 	if roundId != "" {
-		querys = append(querys, elastic.NewMatchPhraseQuery("roundID", roundId))
+		querys = append(querys, elastic.NewBoolQuery().Should(
+			elastic.NewBoolQuery().Should(elastic.NewTermQuery("financialRoundID", roundId), elastic.NewTermQuery("financialRoundID.keyword", roundId)).MinimumNumberShouldMatch(1),
+			elastic.NewBoolQuery().Must(elastic.NewMatchPhraseQuery("roundID", roundId)).MustNot(elastic.NewExistsQuery("financialRoundID")),
+		).MinimumNumberShouldMatch(1))
 	}
 	querys = append(querys, elastic.NewRangeQuery("isTourist").Lte(0))
 	boolQuery := elastic.NewBoolQuery().Must(querys...)

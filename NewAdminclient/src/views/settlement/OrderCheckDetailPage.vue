@@ -14,7 +14,7 @@
           <el-input v-model.trim="officeNumber" clearable class="wide-input" />
         </div>
         <div class="field-inline">
-          <el-button type="primary" :loading="loading" @click="search">查询</el-button>
+          <el-button type="primary" :loading="loading" @click="searchFirstPage">查询</el-button>
         </div>
       </div>
     </el-card>
@@ -25,9 +25,17 @@
           <div class="panel-kicker">Result</div>
           <div class="panel-title">查询结果</div>
         </div>
-        <div class="table-meta">共 {{ tableData.length }} 条</div>
+        <div class="table-meta">共 {{ total }} 条</div>
       </div>
       <app-table :data="tableData" :columns="columns" :loading="loading" />
+      <el-pagination
+        v-if="total > pageSize"
+        :current-page="page"
+        :page-size="pageSize"
+        :total="total"
+        layout="prev, pager, next"
+        @current-change="changePage"
+      />
     </el-card>
 
     <el-dialog
@@ -44,9 +52,9 @@
 
 <script>
 import AppTable from "@/components/AppTable.vue";
-import { getQueryOrder, getSettlement } from "@/api/data";
+import { getSettlement } from "@/api/data";
 import SettlementRecordDialog from "./SettlementRecordDialog.vue";
-import { formatAmount, formatPlayedTime, parseMaybeJson } from "./settlementHelpers";
+import { formatAmount, formatPlayedTime, parseMaybeJson, settlementRoundNumber } from "./settlementHelpers";
 
 export default {
   name: "OrderCheckDetailPage",
@@ -59,6 +67,9 @@ export default {
       loading: false,
       officeNumber: "",
       tableData: [],
+      page: 1,
+      pageSize: 50,
+      total: 0,
       detailVisible: false,
       detailRow: null,
     };
@@ -69,7 +80,7 @@ export default {
         { title: "游戏ID", key: "gameId", width: 100, align: "center" },
         { title: "游戏名称", key: "gameName", minWidth: 160, align: "center" },
         { title: "玩家ID", key: "userId", minWidth: 120, align: "center" },
-        { title: "局号", key: "roundID", minWidth: 180, align: "center" },
+        { title: "局号", key: "gameRoundNumber", minWidth: 180, align: "center" },
         {
           title: "对局时间",
           key: "playedDate",
@@ -121,7 +132,16 @@ export default {
       if (!row.gameName && row.game_name) row.gameName = row.game_name;
       if (row.bet == null && row.all_bets != null) row.bet = row.all_bets;
       if (row.win == null && row.all_bonus != null) row.win = row.all_bonus;
+      row.gameRoundNumber = settlementRoundNumber(row);
       return row;
+    },
+    searchFirstPage() {
+      this.page = 1;
+      this.search();
+    },
+    changePage(page) {
+      this.page = page;
+      this.search();
     },
     async search() {
       if (!this.officeNumber) {
@@ -130,23 +150,14 @@ export default {
       }
       this.loading = true;
       try {
-        let rows = [];
-        try {
-          const response = await getQueryOrder({ roundId: this.officeNumber });
-          const payload = response.data.data;
-          if (Array.isArray(payload)) rows = payload;
-          else if (payload && Array.isArray(payload.data)) rows = payload.data;
-          else if (payload && typeof payload === "object") rows = [payload];
-        } catch (error) {
-          const fallback = await getSettlement({
-            officeNumber: this.officeNumber,
-            page: 1,
-            pageSize: 50,
-          });
-          const fallbackData = fallback && fallback.data && fallback.data.data;
-          rows = (fallbackData && fallbackData.data) || [];
-        }
-        this.tableData = rows.map((item) => this.normalizeRow(item));
+        const response = await getSettlement({
+          officeNumber: this.officeNumber,
+          page: this.page,
+          pageSize: this.pageSize,
+        });
+        const payload = response.data.data || {};
+        this.tableData = (payload.data || []).map((item) => this.normalizeRow(item));
+        this.total = payload.total || 0;
         if (!this.tableData.length) {
           this.$message.info("未查到对应注单");
         }

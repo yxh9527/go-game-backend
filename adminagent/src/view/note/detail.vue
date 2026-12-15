@@ -233,7 +233,7 @@
                       "?agent=" +
                       params.row.agentId +
                       "&on=" +
-                      params.row.officeNumber,
+                      (params.row.financialRoundID || params.row.officeNumber),
                   },
                   style: {
                     marginRight: "5px",

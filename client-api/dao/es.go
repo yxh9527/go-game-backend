@@ -178,7 +178,8 @@ func (d *ESDao) GetRecordDetail(recordId string, userId, gameId uint32, symbol s
 	}
 	idQueries := []elastic.Query{
 		elastic.NewTermQuery("hash", recordId),
-		elastic.NewTermQuery("roundID", recordId),
+		elastic.NewBoolQuery().Should(elastic.NewTermQuery("financialRoundID", recordId), elastic.NewTermQuery("financialRoundID.keyword", recordId)).MinimumNumberShouldMatch(1),
+		elastic.NewBoolQuery().Must(elastic.NewTermQuery("roundID", recordId)).MustNot(elastic.NewExistsQuery("financialRoundID")),
 	}
 	for _, idQuery := range idQueries {
 		should := []elastic.Query{elastic.NewTermQuery("gameId", gameId)}
@@ -253,7 +254,9 @@ func normalizeBillAmounts(raw []byte, item *BillItem) {
 			item.Award = 0
 		}
 		if item.Bet > 0 {
-			// 防御：新字段下 bet 不应为正
+			if strings.TrimSpace(item.Desc) == "settlement" && item.Award == 0 {
+				item.Award = item.Bet
+			}
 			item.Bet = 0
 		}
 		return

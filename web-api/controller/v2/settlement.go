@@ -1,4 +1,4 @@
-﻿package v2
+package v2
 
 import (
 	"app/entity"
@@ -15,6 +15,13 @@ import (
 	"github.com/olivere/elastic/v7"
 	"go.uber.org/zap"
 )
+
+func settlementRoundQuery(number string) elastic.Query {
+	return elastic.NewBoolQuery().Should(
+		elastic.NewMatchPhraseQuery("roundID", number),
+		elastic.NewBoolQuery().Should(elastic.NewTermQuery("financialRoundID", number), elastic.NewTermQuery("financialRoundID.keyword", number)).MinimumNumberShouldMatch(1),
+	).MinimumNumberShouldMatch(1)
+}
 
 func SettlementList(ctx *gin.Context) {
 	startTime, errStart := strconv.ParseInt(ctx.Query("startTime"), 10, 0)
@@ -53,7 +60,7 @@ func SettlementList(ctx *gin.Context) {
 		querys = append(querys, elastic.NewRangeQuery("playedDate").Gte(startTime*1000).Lt(endTime*1000))
 	}
 	if officeNumber != "" {
-		querys = append(querys, elastic.NewMatchPhraseQuery("roundID", officeNumber))
+		querys = append(querys, settlementRoundQuery(officeNumber))
 	}
 	if hash != "" {
 		querys = append(querys, elastic.NewMatchQuery("hash", hash))
@@ -127,7 +134,7 @@ func SettlementListWithAgentId(ctx *gin.Context) {
 		querys = append(querys, elastic.NewRangeQuery("playedDate").Gte(startTime).Lt(endTime))
 	}
 	if officeNumber != "" {
-		querys = append(querys, elastic.NewMatchPhraseQuery("roundID", officeNumber))
+		querys = append(querys, settlementRoundQuery(officeNumber))
 	}
 	querys = append(querys, elastic.NewTermQuery("agentId", agentId))
 	querys = append(querys, elastic.NewRangeQuery("isTourist").Lte(0))
@@ -181,7 +188,7 @@ func ExportSettlmentCountWithAgentId(ctx *gin.Context) {
 		querys = append(querys, elastic.NewRangeQuery("playedDate").Gte(startTime*1000).Lt(endTime*1000))
 	}
 	if officeNumber != "" {
-		querys = append(querys, elastic.NewMatchPhraseQuery("roundID", officeNumber))
+		querys = append(querys, settlementRoundQuery(officeNumber))
 	}
 	if hash != "" {
 		querys = append(querys, elastic.NewMatchQuery("hash", hash))
@@ -249,7 +256,7 @@ func ExportSettlementsWithAgentId(ctx *gin.Context) {
 		querys = append(querys, elastic.NewRangeQuery("playedDate").Gte(startTime*1000).Lt(endTime*1000))
 	}
 	if officeNumber != "" {
-		querys = append(querys, elastic.NewMatchPhraseQuery("roundID", officeNumber))
+		querys = append(querys, settlementRoundQuery(officeNumber))
 	}
 	if hash != "" {
 		querys = append(querys, elastic.NewMatchQuery("hash", hash))

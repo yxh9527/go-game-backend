@@ -281,7 +281,7 @@ export default {
       return this.normalized.typeText || (this.mode === "fruit" ? "Fruit" : "Slots");
     },
     heroRound() {
-      return this.normalized.recordId || "-";
+      return this.normalized.roundNumber || this.normalized.recordId || "-";
     },
     heroTime() {
       return this.normalized.time || "";

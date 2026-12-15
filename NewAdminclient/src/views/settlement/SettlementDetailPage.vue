@@ -82,7 +82,7 @@ import AppTable from "@/components/AppTable.vue";
 import { getGameData2, getLinkageList, getSettlement } from "@/api/data";
 import { setting } from "@/config";
 import SettlementRecordDialog from "./SettlementRecordDialog.vue";
-import { formatAmount, formatPlayedTime, parseMaybeJson, resolveChineseGameName } from "./settlementHelpers";
+import { formatAmount, formatPlayedTime, parseMaybeJson, resolveChineseGameName, settlementRoundNumber } from "./settlementHelpers";
 
 export default {
   name: "SettlementDetailPage",
@@ -128,7 +128,7 @@ export default {
           align: "center",
           render: (h, { row }) => h("span", this.resolveGameName(row)),
         },
-        { title: "局号", key: "roundID", minWidth: 220, align: "center" },
+        { title: "局号", key: "gameRoundNumber", minWidth: 220, align: "center" },
         { title: "用户ID", key: "userId", minWidth: 90, align: "center" },
         { title: "账号", key: "account", minWidth: 100, align: "center" },
         { title: "昵称", key: "nickName", minWidth: 100, align: "center" },
@@ -270,6 +270,7 @@ export default {
       const row = { ...item };
       row.detail = parseMaybeJson(row.detail || row.log);
       if (!row.roundID && row.roundId) row.roundID = row.roundId;
+      row.gameRoundNumber = settlementRoundNumber(row);
       return row;
     },
     async fetchList() {
@@ -308,7 +309,7 @@ export default {
         query: {
           id: row.userId,
           agent: row.agentId,
-          on: row.roundID,
+          on: row.financialRoundID || row.roundID,
         },
       });
       window.open(route.href, "_blank");

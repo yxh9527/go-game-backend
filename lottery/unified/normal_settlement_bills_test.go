@@ -64,6 +64,9 @@ func TestNormalPayoutBillsAreFrozenBeforeCreditAndOnlyConfirmedBalancesAreProjec
 			if rows[0].Desc != want {
 				t.Fatal(rows[0])
 			}
+			if mode == financeModeNormal && (rows[0].Bet != 0 || rows[0].Award != first.Bet) {
+				t.Fatalf("settlement credit in wrong column: %+v", rows[0])
+			}
 		})
 	}
 }

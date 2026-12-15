@@ -49,6 +49,10 @@
       "roundID": {
         "type": "text"
       },
+      "financialRoundID": {
+        "type": "keyword",
+        "ignore_above": 256
+      },
       "init": {
         "type": "text"
       },

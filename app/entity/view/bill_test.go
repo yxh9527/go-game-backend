@@ -45,3 +45,13 @@ func TestBillNormalizeKeepsBetOnWager(t *testing.T) {
 		t.Fatalf("award want 0, got %s", bill.Award)
 	}
 }
+
+func TestBillNormalizeSettlementCredit(t *testing.T) {
+	for _, fixture := range []struct{ bet, award int64 }{{10, 0}, {0, 10}, {10, 10}} {
+		bill := &Bill{Msg: "settlement", Bets: decimal.NewFromInt(fixture.bet), Award: decimal.NewFromInt(fixture.award), UserScore: decimal.RequireFromString("99953.02")}
+		bill.Normalize()
+		if !bill.Bets.IsZero() || !bill.Award.Equal(decimal.NewFromInt(10)) || !bill.UserScore.Sub(bill.Bets.Add(bill.Award)).Equal(decimal.RequireFromString("99943.02")) {
+			t.Fatalf("settlement %v: bet=%s award=%s balance=%s", fixture, bill.Bets, bill.Award, bill.UserScore)
+		}
+	}
+}

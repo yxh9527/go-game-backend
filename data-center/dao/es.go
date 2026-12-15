@@ -31,7 +31,7 @@ func (esDao *ESDao) BulkRecordsSave(data []*entity.CacheRecordsReq) error {
 		if req == nil || req.RoundID == "" {
 			return fmt.Errorf("record identity missing")
 		}
-		req.Hash = fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d|%d|%s", req.AgentId, req.UserId, req.RoundID))))
+		req.Hash = fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d|%d|%s", req.AgentId, req.UserId, req.SettlementRoundKey()))))
 		bulk.Add(elastic.NewBulkIndexRequest().Index(esindex.Settlement()).Id(req.Hash).Doc(req))
 	}
 	return saveCheckedBulk(bulk, len(data))

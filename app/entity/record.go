@@ -42,6 +42,16 @@ type CacheRecordsReq struct {
 	Chips          float64 `json:"chips"`
 	Complete       bool    `json:"complete"`
 	IsTourist      int32   `json:"isTourist"`
+
+	FinancialRoundID string `json:"financialRoundID,omitempty"`
+}
+
+// SettlementRoundKey returns the original round identity for deduplication and accounting.
+func (r *CacheRecordsReq) SettlementRoundKey() string {
+	if r.FinancialRoundID != "" {
+		return r.FinancialRoundID
+	}
+	return r.RoundID
 }
 
 type CommonRecord struct {

@@ -119,7 +119,8 @@ func (esDao *ESDao) GetRecordDetailByKeys(recordId string, userId, gameId uint32
 
 	tryQueries := []elastic.Query{
 		elastic.NewTermQuery("hash", recordId),
-		elastic.NewTermQuery("roundID", recordId),
+		elastic.NewBoolQuery().Should(elastic.NewTermQuery("financialRoundID", recordId), elastic.NewTermQuery("financialRoundID.keyword", recordId)).MinimumNumberShouldMatch(1),
+		elastic.NewBoolQuery().Must(elastic.NewTermQuery("roundID", recordId)).MustNot(elastic.NewExistsQuery("financialRoundID")),
 	}
 	for _, idQuery := range tryQueries {
 		querys := []elastic.Query{

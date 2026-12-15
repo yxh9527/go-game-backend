@@ -23,6 +23,26 @@ func reportRound(count int) *financeRound {
 	return round
 }
 
+func TestFinalReportsUseTheGameRoundNumberAndPreserveFinancialIdentity(t *testing.T) {
+	round := reportRound(2)
+	for _, row := range round.Settlement.Reports {
+		row.Log = fmt.Sprintf(`{"completedDisplayReport":{"agentId":7,"userId":%d,"currency":"CNY","inning":1456}}`, row.UserId)
+	}
+	rows, err := settlementReportBatch(round)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("expected two reports, got %v, %v", rows, err)
+	}
+	for i, row := range rows {
+		if row.RoundID != "1456" || row.FinancialRoundID != round.RoundID || row.UserId != uint32(42+i) {
+			t.Fatalf("unexpected projection: %+v", row)
+		}
+		source := round.Settlement.Reports[i]
+		if source.RoundID != round.RoundID || source.FinancialRoundID != "" {
+			t.Fatalf("financial snapshot changed: %+v", source)
+		}
+	}
+}
+
 func TestPendingReportsDoNotExtendOneHourRetentionAndIncompleteResultsCannotBeProjected(t *testing.T) {
 	service := &LotteryService{}
 	round := reportRound(1)

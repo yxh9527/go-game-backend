@@ -23,4 +23,6 @@ type Settlement struct {
 	Symbol          string  `json:"symbol"`
 	IsTourist       int32   `json:"isTourist"`
 	Log             string  `json:"log"`
+
+	FinancialRoundID string `json:"financialRoundID,omitempty"`
 }

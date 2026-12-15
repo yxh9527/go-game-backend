@@ -53,6 +53,18 @@ export const parseMaybeJson = (value) => {
   return current;
 };
 
+export const settlementRoundNumber = (row) => {
+  if (row.financialRoundID && row.roundID) return row.roundID;
+  const log = parseMaybeJson(row.log);
+  const report = log && log.completedDisplayReport;
+  if (report) {
+    const ticket = report.detail && report.detail.serialFull;
+    if ((report.roomType === 61 || report.roomType === 63) && ticket) return String(ticket);
+    if (Number.isSafeInteger(report.inning) && report.inning > 0) return String(report.inning);
+  }
+  return row.roundID || row.roundId || row.officeNumber || "";
+};
+
 const normalizeOssBaseUrl = (url) => {
   if (!url) return "";
   return url.endsWith("/") ? url : url + "/";
@@ -449,6 +461,7 @@ export const normalizeSettlementRow = (row, ossUrl) => {
 
   return {
     raw: source,
+    roundNumber: settlementRoundNumber(source),
     detail: resolved.detail,
     info: info,
     gameId: gameId,

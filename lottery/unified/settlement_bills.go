@@ -84,6 +84,10 @@ func settlementBillBatch(round *financeRound) ([]*entity.CacheBillsReq, error) {
 			}
 		}
 		copy := *source
+		if settlement.Mode == financeModeNormal {
+			copy.Award = copy.Bet
+			copy.Bet = 0
+		}
 		copy.CurrentScore = report.Balance
 		rows = append(rows, &copy)
 		seen[source.UserId] = true

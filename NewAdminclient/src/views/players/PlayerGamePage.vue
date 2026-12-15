@@ -86,7 +86,7 @@
 <script>
 import AppTable from "@/components/AppTable.vue";
 import SettlementRecordDialog from "@/views/settlement/SettlementRecordDialog.vue";
-import { parseMaybeJson } from "@/views/settlement/settlementHelpers";
+import { parseMaybeJson, settlementRoundNumber } from "@/views/settlement/settlementHelpers";
 import { getGameData2, getPlayerFwDetailData, getPlayerInfoData } from "@/api/data";
 import { formatDateTime, toFixedValue } from "./playersHelpers";
 
@@ -126,7 +126,7 @@ export default {
       return [
         { title: "游戏ID", key: "gameId", width: 100, align: "center" },
         { title: "游戏名称", key: "gameName", minWidth: 180, align: "center" },
-        { title: "局号", key: "roundID", minWidth: 180, align: "center" },
+        { title: "局号", key: "gameRoundNumber", minWidth: 180, align: "center" },
         {
           title: "对局时间",
           key: "playedDate",
@@ -210,6 +210,7 @@ export default {
         this.tableData = (payload.data || []).map((item) => ({
           ...item,
           detail: parseMaybeJson(item.detail),
+          gameRoundNumber: settlementRoundNumber(item),
         }));
         this.pageData.current = payload.total || 0;
       } finally {
@@ -239,7 +240,7 @@ export default {
         query: {
           id: row.userId,
           agent: row.agentId,
-          on: row.roundID,
+          on: row.financialRoundID || row.roundID,
         },
       });
       window.open(route.href, "_blank");

@@ -47,7 +47,7 @@ func settlementHistoryRecord(financial *entity.CacheRecordsReq) (*UserCenterReco
 		return nil, fmt.Errorf("invalid confirmed settlement balance")
 	}
 	row.Balance = &balance
-	row.FinancialRoundID = financial.RoundID
+	row.FinancialRoundID = financial.SettlementRoundKey()
 	row.FinancialGameID = financial.GameId
 	row.Aggregate = nil
 	return &row, nil

@@ -5,6 +5,7 @@ import (
 	"app/entity"
 	"bufio"
 	"context"
+	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -65,6 +66,38 @@ func TestBulkRetryWithStableRecordAndBillIDs(t *testing.T) {
 				t.Fatalf("left=%v ids=%v", left, ids)
 			}
 		})
+	}
+}
+
+func TestBulkSettlementPublicRoundNumberDoesNotReplaceFinancialDocumentID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scan := bufio.NewScanner(r.Body)
+		for _, financialID := range []string{"finance-a", "finance-b"} {
+			var index map[string]map[string]string
+			var row entity.CacheRecordsReq
+			if !scan.Scan() || json.Unmarshal(scan.Bytes(), &index) != nil || !scan.Scan() || json.Unmarshal(scan.Bytes(), &row) != nil {
+				t.Error("missing index operation or settlement document")
+				return
+			}
+			wantID := fmt.Sprintf("%x", md5.Sum([]byte("7|42|"+financialID)))
+			if row.RoundID != "1456" || row.FinancialRoundID != financialID || row.Hash != wantID || index["index"]["_id"] != wantID {
+				t.Errorf("round %s: row=%+v index=%v", financialID, row, index)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"errors":false,"items":[{"index":{"status":201}},{"index":{"status":201}}]}`)
+	}))
+	defer server.Close()
+	client, err := elastic.NewClient(elastic.SetURL(server.URL), elastic.SetSniff(false), elastic.SetHealthcheck(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Stop()
+	if err := NewESDao(client).BulkRecordsSave([]*entity.CacheRecordsReq{
+		{AgentId: 7, UserId: 42, RoundID: "1456", FinancialRoundID: "finance-a"},
+		{AgentId: 7, UserId: 42, RoundID: "1456", FinancialRoundID: "finance-b"},
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

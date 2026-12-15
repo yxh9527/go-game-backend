@@ -2,9 +2,11 @@ package unified
 
 import (
 	"app/entity"
+	"encoding/json"
 	"fmt"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
+	"strconv"
 	"time"
 )
 
@@ -95,6 +97,10 @@ func settlementReportBatch(round *financeRound) ([]*entity.CacheRecordsReq, erro
 		if err := attachSmartTaskSettlementProof(round, &row); err != nil {
 			return nil, err
 		}
+		if number := gameSettlementRoundNumber(&row, round); number != "" {
+			row.FinancialRoundID = row.RoundID
+			row.RoundID = number
+		}
 		reports = append(reports, &row)
 		seen[source.UserId] = true
 	}
@@ -102,6 +108,29 @@ func settlementReportBatch(round *financeRound) ([]*entity.CacheRecordsReq, erro
 		return nil, fmt.Errorf("final reports do not cover every confirmed account")
 	}
 	return reports, nil
+}
+
+// Use the round number frozen in the original finished game record.
+func gameSettlementRoundNumber(row *entity.CacheRecordsReq, round *financeRound) string {
+	if round.Scratch != nil {
+		return round.Scratch.Serial
+	}
+	var log struct {
+		Report struct {
+			Inning   int64  `json:"inning"`
+			AgentID  uint32 `json:"agentId"`
+			UserID   uint32 `json:"userId"`
+			Currency string `json:"currency"`
+		} `json:"completedDisplayReport"`
+	}
+	if json.Unmarshal([]byte(row.Log), &log) != nil {
+		return ""
+	}
+	report := log.Report
+	if report.Inning < 1 || report.Inning > 9007199254740991 || report.AgentID != row.AgentId || report.UserID != row.UserId || report.Currency != row.Currency {
+		return ""
+	}
+	return strconv.FormatInt(report.Inning, 10)
 }
 
 // Use only the already existing final round snapshots. No wallet, balance

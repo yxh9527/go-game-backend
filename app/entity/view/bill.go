@@ -30,8 +30,16 @@ func (b *Bill) Normalize() {
 	if b.Award.LessThan(decimal.Zero) {
 		b.Award = decimal.Zero
 	}
-	if strings.TrimSpace(b.Msg) != "返奖" {
-		return
+	switch strings.TrimSpace(b.Msg) {
+	case "settlement":
+		// Old unified settlements stored the credit in bet, with award set to zero.
+		if b.Bets.IsPositive() {
+			if b.Award.IsZero() {
+				b.Award = b.Bets
+			}
+			b.Bets = decimal.Zero
+		}
+	case "返奖":
+		b.Bets = decimal.Zero
 	}
-	b.Bets = decimal.Zero
 }

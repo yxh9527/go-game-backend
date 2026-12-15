@@ -92,7 +92,11 @@ func (es *ESDao) smartTaskSettledNet(ctx context.Context, task map[string]any) (
 
 func smartTaskDocumentNet(task, report map[string]any) (int64, error) {
 	attempt := paymentMap(task["activeAttempt"])
-	if !validSmartAttempt(smartTaskInput{AgentID: gogameNumber(task["agentId"]), Attempt: attempt}) || report["level"] == nil || report["complete"] != true || report["roundID"] != attempt["roundId"] || report["currency"] != task["currency"] ||
+	roundID, _ := report["financialRoundID"].(string)
+	if roundID == "" {
+		roundID, _ = report["roundID"].(string)
+	}
+	if !validSmartAttempt(smartTaskInput{AgentID: gogameNumber(task["agentId"]), Attempt: attempt}) || report["level"] == nil || report["complete"] != true || roundID != attempt["roundId"] || report["currency"] != task["currency"] ||
 		gogameNumber(report["agentId"]) != gogameNumber(task["agentId"]) || gogameNumber(report["userId"]) != gogameNumber(task["userId"]) ||
 		gogameNumber(report["gameId"]) != gogameNumber(attempt["gameId"]) || gogameNumber(report["level"]) != gogameNumber(attempt["level"]) {
 		return 0, paymentInvalid("original settlement task identity mismatch")
