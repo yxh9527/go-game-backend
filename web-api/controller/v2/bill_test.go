@@ -1,6 +1,8 @@
 package v2
 
 import (
+	"crypto/md5"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +15,8 @@ import (
 )
 
 func TestBillListResolvesPublicRoundForTheRequestedAccount(t *testing.T) {
-	var lookups, bills int
+	var lookups, bills, displayLookups int
+	key := fmt.Sprintf("%x", md5.Sum([]byte("1|12|gg-original")))
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		query := string(raw)
@@ -29,15 +32,24 @@ func TestBillListResolvesPublicRoundForTheRequestedAccount(t *testing.T) {
 			io.WriteString(w, `{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_source":{"roundID":"25011152-1","financialRoundID":"gg-original"}},{"_source":{"roundID":"25011152-10","financialRoundID":"gg-wrong"}}]}}`)
 		case "/" + esindex.FlowingWater() + "/_search":
 			bills++
-			for _, field := range []string{`"userId":12`, `"agentId":1`, `"roundId":{"query":"gg-original"}`, `"createTime"`, `"symbol":"test"`} {
+			for _, field := range []string{`"userId":12`, `"agentId":1`, `"createTime"`, `"symbol":"test"`} {
 				if !strings.Contains(query, field) {
 					t.Errorf("bill filter missing %s: %s", field, query)
 				}
 			}
+			if bills <= 2 && !strings.Contains(query, `"roundId":{"query":"gg-original"}`) {
+				t.Errorf("bill filter missing original round: %s", query)
+			}
 			if strings.Contains(query, "gg-wrong") || strings.Contains(query, `"agentId":99`) {
 				t.Errorf("wrong scope: %s", query)
 			}
-			io.WriteString(w, `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_source":{"userId":12,"agentId":1,"roundId":"gg-original","flowingWaterOn":"bill-1","bet":-10}}]}}`)
+			io.WriteString(w, `{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_source":{"userId":12,"agentId":1,"gameId":92025,"roundId":"gg-original","flowingWaterOn":"bill-1","bet":-10}},{"_source":{"userId":12,"agentId":1,"gameId":92025,"roundId":"gg-original","flowingWaterOn":"bill-2","award":15}}]}}`)
+		case "/_mget":
+			displayLookups++
+			if strings.Count(query, key) != 1 {
+				t.Errorf("expected exactly one lookup per page for financial round: %s", query)
+			}
+			fmt.Fprintf(w, `{"docs":[{"_id":"%s","found":true,"_source":{"agentId":1,"userId":12,"gameId":92025,"roundID":"25011152-1","financialRoundID":"gg-original"}}]}`, key)
 		default:
 			t.Errorf("unexpected request: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -51,15 +63,16 @@ func TestBillListResolvesPublicRoundForTheRequestedAccount(t *testing.T) {
 	defer es.Stop()
 	router := gin.New()
 	router.GET("/bills", func(c *gin.Context) { c.Set("agentId", int64(1)); billList(c, es) })
-	for _, id := range []string{"25011152-1", "gg-original"} {
+	for _, id := range []string{"25011152-1", "gg-original", ""} {
 		req := httptest.NewRequest(http.MethodGet, "/bills?userId=12&agentId=99&startTime=1&endTime=2&symbol=test&officeNumber="+id, nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"flowingWaterOn":"bill-1"`) {
+		if rec.Code != 200 || strings.Count(rec.Body.String(), `"roundId":"25011152-1"`) != 2 ||
+			strings.Count(rec.Body.String(), `"financialRoundId":"gg-original"`) != 2 {
 			t.Fatalf("%s: %d %s", id, rec.Code, rec.Body.String())
 		}
 	}
-	if lookups != 1 || bills != 2 {
+	if lookups != 1 || bills != 3 || displayLookups != 3 {
 		t.Fatalf("settlement lookups=%d bill queries=%d", lookups, bills)
 	}
 }

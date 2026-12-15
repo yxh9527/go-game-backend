@@ -5,8 +5,10 @@ import (
 	"app/entity/view"
 	"app/esindex"
 	"context"
+	"crypto/md5"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -57,6 +59,50 @@ func billRoundFilter(ctx context.Context, es *elastic.Client, number string, acc
 		filter.Should(elastic.NewMatchPhraseQuery("roundId", row.FinancialRoundID))
 	}
 	return filter, nil
+}
+
+func billDisplayRounds(ctx context.Context, es *elastic.Client, bills []*view.Bill) error {
+	source := elastic.NewFetchSourceContext(true).Include("agentId", "userId", "gameId", "roundID", "financialRoundID")
+	rows := make(map[string][]*view.Bill)
+	lookup := es.MultiGet()
+	for _, bill := range bills {
+		if !strings.HasPrefix(bill.OfficeNumber, "gg-") || bill.UserId <= 0 {
+			continue
+		}
+		// This is the same document key used by lottery when saving go_gp_settlement.
+		key := fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d|%d|%s", bill.AgentId, bill.UserId, bill.OfficeNumber))))
+		if len(rows[key]) == 0 {
+			lookup.Add(elastic.NewMultiGetItem().Index(esindex.Settlement()).Id(key).FetchSource(source))
+		}
+		rows[key] = append(rows[key], bill)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	result, err := lookup.Do(ctx)
+	if err != nil {
+		return err
+	}
+	for _, doc := range result.Docs {
+		if doc == nil || !doc.Found {
+			continue
+		}
+		var settlement view.Settlement
+		if err := json.Unmarshal(doc.Source, &settlement); err != nil {
+			return err
+		}
+		if settlement.OfficeNumber == "" || settlement.OfficeNumber == settlement.FinancialRoundID {
+			continue
+		}
+		for _, bill := range rows[doc.Id] {
+			if settlement.AgentId == bill.AgentId && settlement.UserId == bill.UserId &&
+				settlement.GameId == int64(bill.GameId) && settlement.FinancialRoundID == bill.OfficeNumber {
+				bill.FinancialRoundID = bill.OfficeNumber
+				bill.OfficeNumber = settlement.OfficeNumber
+			}
+		}
+	}
+	return nil
 }
 
 // 流水列表
@@ -120,13 +166,16 @@ func billList(ctx *gin.Context, es *elastic.Client) {
 		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusServiceUnavailable, Msg: "流水查询失败"})
 		return
 	}
-	bills := make([]*view.Bill, 0)
+	bills := make([]*view.Bill, 0, len(resp.Hits.Hits))
 	for _, v := range resp.Hits.Hits {
 		b, _ := v.Source.MarshalJSON()
 		bill := &view.Bill{}
 		json.Unmarshal(b, bill)
 		bill.Normalize()
 		bills = append(bills, bill)
+	}
+	if err := billDisplayRounds(ctx.Request.Context(), es, bills); err != nil {
+		zap.L().Warn("Resolve bill display round failed", zap.Error(err))
 	}
 	result := &entity.BillList{Data: bills, Total: resp.Hits.TotalHits.Value, LastPage: common.CountPage(resp.Hits.TotalHits.Value, int64(pageSize)), Page: int64(page), PerPage: int64(pageSize)}
 	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Data: result, Msg: "成功"})

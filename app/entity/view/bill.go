@@ -20,6 +20,8 @@ type Bill struct {
 	CurrencyType   string          `json:"currency"`
 	GameName       string          `json:"gameName"`
 	Msg            string          `json:"desc"`
+
+	FinancialRoundID string `json:"financialRoundId,omitempty"`
 }
 
 // Normalize 对齐流水读约定：award 为返奖；desc=返奖 时下注置 0。
