@@ -131,7 +131,7 @@ func gameSettlementRoundNumber(row *entity.CacheRecordsReq, round *financeRound)
 		report.Inning < 1 || report.Inning > 9007199254740991 || report.AgentID != row.AgentId || report.UserID != row.UserId || report.Currency != row.Currency {
 		return ""
 	}
-	return fmt.Sprintf("%d-%d", report.RoomID, report.Inning)
+	return fmt.Sprintf("%d%d", report.RoomID, report.Inning)
 }
 
 // Use only the already existing final round snapshots. No wallet, balance

@@ -21,7 +21,7 @@ import (
 	"go.uber.org/zap"
 )
 
-var publicBillRound = regexp.MustCompile(`^[1-9][0-9]{0,15}-[1-9][0-9]{0,15}$`)
+var publicBillRound = regexp.MustCompile(`^[1-9][0-9]{1,31}$`)
 
 func billRoundFilter(ctx context.Context, es *elastic.Client, number string, account []elastic.Query) (elastic.Query, error) {
 	direct := elastic.NewMatchPhraseQuery("roundId", number)

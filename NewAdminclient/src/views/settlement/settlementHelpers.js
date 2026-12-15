@@ -60,7 +60,10 @@ export const settlementRoundNumber = (row) => {
   if (report) {
     const ticket = report.detail && report.detail.serialFull;
     if ((report.roomType === 61 || report.roomType === 63) && ticket) return String(ticket);
-    if (Number.isSafeInteger(report.inning) && report.inning > 0) return String(report.inning);
+    if (Number.isSafeInteger(report.roomId) && report.roomId > 0 &&
+        Number.isSafeInteger(report.inning) && report.inning > 0) {
+      return String(report.roomId) + report.inning;
+    }
   }
   return row.roundID || row.roundId || row.officeNumber || "";
 };

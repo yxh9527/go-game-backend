@@ -33,7 +33,7 @@ func TestFinalReportsUseTheGameRoundNumberAndPreserveFinancialIdentity(t *testin
 		t.Fatalf("expected two reports, got %v, %v", rows, err)
 	}
 	for i, row := range rows {
-		if row.RoundID != "1400001-1456" || row.FinancialRoundID != round.RoundID || row.UserId != uint32(42+i) {
+		if row.RoundID != "14000011456" || row.FinancialRoundID != round.RoundID || row.UserId != uint32(42+i) {
 			t.Fatalf("unexpected projection: %+v", row)
 		}
 		source := round.Settlement.Reports[i]

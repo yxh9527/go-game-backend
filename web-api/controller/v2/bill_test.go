@@ -24,12 +24,12 @@ func TestBillListResolvesPublicRoundForTheRequestedAccount(t *testing.T) {
 		switch r.URL.Path {
 		case "/" + esindex.Settlement() + "/_search":
 			lookups++
-			for _, field := range []string{`"userId":12`, `"agentId":1`, `"roundID":{"query":"25011152-1"}`} {
+			for _, field := range []string{`"userId":12`, `"agentId":1`, `"roundID":{"query":"250111521"}`} {
 				if !strings.Contains(query, field) {
 					t.Errorf("settlement scope missing %s: %s", field, query)
 				}
 			}
-			io.WriteString(w, `{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_source":{"roundID":"25011152-1","financialRoundID":"gg-original"}},{"_source":{"roundID":"25011152-10","financialRoundID":"gg-wrong"}}]}}`)
+			io.WriteString(w, `{"hits":{"total":{"value":2,"relation":"eq"},"hits":[{"_source":{"roundID":"250111521","financialRoundID":"gg-original"}},{"_source":{"roundID":"2501115210","financialRoundID":"gg-wrong"}}]}}`)
 		case "/" + esindex.FlowingWater() + "/_search":
 			bills++
 			for _, field := range []string{`"userId":12`, `"agentId":1`, `"createTime"`, `"symbol":"test"`} {
@@ -49,7 +49,7 @@ func TestBillListResolvesPublicRoundForTheRequestedAccount(t *testing.T) {
 			if strings.Count(query, key) != 1 {
 				t.Errorf("expected exactly one lookup per page for financial round: %s", query)
 			}
-			fmt.Fprintf(w, `{"docs":[{"_id":"%s","found":true,"_source":{"agentId":1,"userId":12,"gameId":92025,"roundID":"25011152-1","financialRoundID":"gg-original"}}]}`, key)
+			fmt.Fprintf(w, `{"docs":[{"_id":"%s","found":true,"_source":{"agentId":1,"userId":12,"gameId":92025,"roundID":"250111521","financialRoundID":"gg-original"}}]}`, key)
 		default:
 			t.Errorf("unexpected request: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -63,11 +63,11 @@ func TestBillListResolvesPublicRoundForTheRequestedAccount(t *testing.T) {
 	defer es.Stop()
 	router := gin.New()
 	router.GET("/bills", func(c *gin.Context) { c.Set("agentId", int64(1)); billList(c, es) })
-	for _, id := range []string{"25011152-1", "gg-original", ""} {
+	for _, id := range []string{"250111521", "gg-original", ""} {
 		req := httptest.NewRequest(http.MethodGet, "/bills?userId=12&agentId=99&startTime=1&endTime=2&symbol=test&officeNumber="+id, nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-		if rec.Code != 200 || strings.Count(rec.Body.String(), `"roundId":"25011152-1"`) != 2 ||
+		if rec.Code != 200 || strings.Count(rec.Body.String(), `"roundId":"250111521"`) != 2 ||
 			strings.Count(rec.Body.String(), `"financialRoundId":"gg-original"`) != 2 {
 			t.Fatalf("%s: %d %s", id, rec.Code, rec.Body.String())
 		}
