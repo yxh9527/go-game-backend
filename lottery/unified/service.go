@@ -251,10 +251,16 @@ type LotteryService struct {
 	// testCurrencyHook 仅测试使用：拦截余额变更，避免依赖真实 Redis。
 	testCurrencyHook func(id uint32, delta int64) (int64, services.ErrorCode)
 	// testSkipPoolSideEffects 仅测试使用：跳过奖池/账单副作用。
-	testSkipPoolSideEffects bool
-	testScratchMirror       func(*financeRound) error
-	testScratchSold         func(context.Context, dao.ScratchScope, []string) (map[string]bool, error)
-	testResolveRuntime      func(uint32, uint32, uint32) (*roundRuntime, services.ErrorCode)
+	testSkipPoolSideEffects     bool
+	testScratchMirror           func(*financeRound) error
+	testScratchSold             func(context.Context, dao.ScratchScope, []string) (map[string]bool, error)
+	testScratchPoolDecision     func(context.Context, *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error)
+	testResolveRuntime          func(uint32, uint32, uint32) (*roundRuntime, services.ErrorCode)
+	testCanAffordRoundNetPayout func(agentID, userID uint32, runtime *roundRuntime, totalBetCNY, totalPayoutCNY decimal.Decimal) bool
+	// testPoolControlAuditSink 仅测试使用：拦截池控决策审计，避免真实 ES。
+	testPoolControlAuditSink func(*dao.PoolControlDecisionLog)
+	// testPoolControlMode 仅测试使用：覆盖按代理池控模式（enforce|shadow）。
+	testPoolControlMode func(agent uint32) string
 }
 
 type PoolChangeRecord struct {
@@ -1197,6 +1203,9 @@ func (d *LotteryService) canAffordRoundNetPayout(
 	totalBetCNY decimal.Decimal,
 	totalPayoutCNY decimal.Decimal,
 ) bool {
+	if d.testCanAffordRoundNetPayout != nil {
+		return d.testCanAffordRoundNetPayout(agentID, userID, runtime, totalBetCNY, totalPayoutCNY)
+	}
 	netAward := totalPayoutCNY.Sub(totalBetCNY)
 	if !netAward.IsPositive() {
 		return true
@@ -1628,6 +1637,7 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 			resp.ReservationId = round.Reservation.ReservationID
 			resp.TotalPayoutCny = round.Reservation.TotalPayoutCNY
 			resp.ExpiresAt = round.Reservation.ExpiresAt
+			resp.OutcomeHash = round.Reservation.OutcomeHash
 			resp.ReservationMode = round.Reservation.Mode
 			resp.Reason = ""
 			return resp, nil
@@ -1758,6 +1768,7 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 		resp.State = round.State
 		resp.ReservationId = round.Reservation.ReservationID
 		resp.ExpiresAt = round.Reservation.ExpiresAt
+		resp.OutcomeHash = round.Reservation.OutcomeHash
 		resp.ReservationMode = round.Reservation.Mode
 		return resp, nil
 	}
@@ -1808,6 +1819,7 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 	resp.State = round.State
 	resp.ReservationId = round.Reservation.ReservationID
 	resp.ExpiresAt = round.Reservation.ExpiresAt
+	resp.OutcomeHash = round.Reservation.OutcomeHash
 	resp.ReservationMode = round.Reservation.Mode
 	return resp, nil
 }
@@ -2340,72 +2352,9 @@ func (d *LotteryService) Settlement(_ context.Context, req *services.SettlementR
 		settlementClaim.PoolApplied = true
 	}
 
-	if round.Reservation != nil &&
-		round.Reservation.Status == string(financeStateReserved) &&
-		!settlementClaim.ReleaseDone {
-		reserved, parseErr := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
-		if parseErr != nil {
-			resp.Code = services.ErrorCode_SYSTEM_ERROR
-			return resp, nil
-		}
-		releaseID := fmt.Sprintf("settle:%s", req.SettlementId)
-		if d.testSkipPoolSideEffects && round.Scratch == nil {
-			settlementClaim.ReleaseDone = true
-			round.Reservation.ReleaseID = releaseID
-			round.Reservation.ReleaseReason = reservationReleaseReasonSettle
-		} else {
-			zap.L().Info("结算开始回退预扣到水池",
-				zap.Uint32("agent", round.Agent),
-				zap.Uint32("gameId", round.GameID),
-				zap.String("poolSymbol", round.PoolSymbol),
-				zap.String("roundId", round.RoundID),
-				zap.String("settlementId", req.SettlementId),
-				zap.String("reservationId", round.Reservation.ReservationID),
-				zap.String("amountCny", reserved.String()),
-				zap.String("mode", mode),
-				zap.String("releaseId", releaseID),
-			)
-			released := dao.ReleaseWithLedgerResult{}
-			if round.Scratch != nil {
-				var releaseErr error
-				released, releaseErr = d.rds.ReleaseAgentReservedWithLedger(int64(round.Agent), round.PoolSymbol, reserved, round.Reservation.ReservationID, round.RoundID, releaseID, reservationReleaseReasonSettle, true)
-				if releaseErr != nil {
-					resp.Code = services.ErrorCode_SYSTEM_ERROR
-					return resp, nil
-				}
-			} else {
-				released = dao.CacheIns().ReleasePoolReservationWithLedger(
-					int64(round.Agent),
-					round.PoolSymbol,
-					reserved,
-					round.Reservation.ReservationID,
-					round.RoundID,
-					releaseID,
-					reservationReleaseReasonSettle,
-					true,
-				)
-			}
-			if !released.Ok {
-				zap.L().Error("结算回退预扣失败",
-					zap.String("roundId", round.RoundID),
-					zap.String("settlementId", req.SettlementId),
-					zap.String("reservationId", round.Reservation.ReservationID),
-					zap.String("amountCny", reserved.String()),
-				)
-				resp.Code = services.ErrorCode_SYSTEM_ERROR
-				return resp, nil
-			}
-			settlementClaim.ReleaseDone = true
-			round.Reservation.ReleaseID = releaseID
-			round.Reservation.ReleaseReason = reservationReleaseReasonSettle
-			zap.L().Info("结算预扣已回退水池",
-				zap.String("roundId", round.RoundID),
-				zap.String("settlementId", req.SettlementId),
-				zap.String("reservationId", round.Reservation.ReservationID),
-				zap.String("amountCny", reserved.String()),
-				zap.Bool("alreadyReleased", released.AlreadyReleased),
-			)
-		}
+	if code := d.releaseReservationForSettlementLocked(round, settlementClaim, req.SettlementId, mode); code != services.ErrorCode_OK {
+		resp.Code = code
+		return resp, nil
 	}
 
 	if mode == financeModeVoidRefund {
@@ -3099,6 +3048,77 @@ func (d *LotteryService) isActiveLiabilityCap(round *financeRound) bool {
 		round.Reservation != nil &&
 		round.Reservation.Status == string(financeStateReserved) &&
 		round.Reservation.Mode == reservationModeLiabilityCap
+}
+
+// releaseReservationForSettlementLocked 按 settlementId 幂等释放当前 RESERVED 预留。
+// NORMAL / SEAT_NET 共用；成功时写入 ReleaseDone / ReleaseID / ReleaseReason。
+func (d *LotteryService) releaseReservationForSettlementLocked(round *financeRound, settlement *financeSettlement, settlementID, mode string) services.ErrorCode {
+	if round == nil || settlement == nil || round.Reservation == nil ||
+		round.Reservation.Status != string(financeStateReserved) ||
+		settlement.ReleaseDone {
+		return services.ErrorCode_OK
+	}
+	reserved, parseErr := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
+	if parseErr != nil {
+		return services.ErrorCode_SYSTEM_ERROR
+	}
+	releaseID := fmt.Sprintf("settle:%s", settlementID)
+	if d.testSkipPoolSideEffects && round.Scratch == nil {
+		settlement.ReleaseDone = true
+		round.Reservation.ReleaseID = releaseID
+		round.Reservation.ReleaseReason = reservationReleaseReasonSettle
+		return services.ErrorCode_OK
+	}
+	zap.L().Info("结算开始回退预扣到水池",
+		zap.Uint32("agent", round.Agent),
+		zap.Uint32("gameId", round.GameID),
+		zap.String("poolSymbol", round.PoolSymbol),
+		zap.String("roundId", round.RoundID),
+		zap.String("settlementId", settlementID),
+		zap.String("reservationId", round.Reservation.ReservationID),
+		zap.String("amountCny", reserved.String()),
+		zap.String("mode", mode),
+		zap.String("releaseId", releaseID),
+	)
+	released := dao.ReleaseWithLedgerResult{}
+	if round.Scratch != nil {
+		var releaseErr error
+		released, releaseErr = d.rds.ReleaseAgentReservedWithLedger(int64(round.Agent), round.PoolSymbol, reserved, round.Reservation.ReservationID, round.RoundID, releaseID, reservationReleaseReasonSettle, true)
+		if releaseErr != nil {
+			return services.ErrorCode_SYSTEM_ERROR
+		}
+	} else {
+		released = dao.CacheIns().ReleasePoolReservationWithLedger(
+			int64(round.Agent),
+			round.PoolSymbol,
+			reserved,
+			round.Reservation.ReservationID,
+			round.RoundID,
+			releaseID,
+			reservationReleaseReasonSettle,
+			true,
+		)
+	}
+	if !released.Ok {
+		zap.L().Error("结算回退预扣失败",
+			zap.String("roundId", round.RoundID),
+			zap.String("settlementId", settlementID),
+			zap.String("reservationId", round.Reservation.ReservationID),
+			zap.String("amountCny", reserved.String()),
+		)
+		return services.ErrorCode_SYSTEM_ERROR
+	}
+	settlement.ReleaseDone = true
+	round.Reservation.ReleaseID = releaseID
+	round.Reservation.ReleaseReason = reservationReleaseReasonSettle
+	zap.L().Info("结算预扣已回退水池",
+		zap.String("roundId", round.RoundID),
+		zap.String("settlementId", settlementID),
+		zap.String("reservationId", round.Reservation.ReservationID),
+		zap.String("amountCny", reserved.String()),
+		zap.Bool("alreadyReleased", released.AlreadyReleased),
+	)
+	return services.ErrorCode_OK
 }
 
 // roundAcceptsBets：BETTING 可下注；责任上限预留下的 RESERVED 也允许继续加注。

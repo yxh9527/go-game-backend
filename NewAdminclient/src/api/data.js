@@ -917,3 +917,41 @@ export const syncAllPoolConfig = (params) =>
       ...params,
     },
   });
+
+export const getRobotPolicy = () =>
+  request({
+    url: "v2/govern/robotPolicy",
+    method: "get",
+    params: {
+      token: getToken(),
+    },
+  });
+
+export const updateRobotPolicy = (params) =>
+  request({
+    url: "v2/govern/robotPolicy",
+    method: "put",
+    params: {
+      token: getToken(),
+      ...params,
+    },
+  });
+
+export const getPoolControlPolicy = () =>
+  request({
+    url: "v2/govern/poolControlPolicy",
+    method: "get",
+    params: {
+      token: getToken(),
+    },
+  });
+
+export const updatePoolControlPolicy = (payload) =>
+  request({
+    url: "v2/govern/poolControlPolicy",
+    method: "put",
+    params: {
+      token: getToken(),
+    },
+    data: payload,
+  });

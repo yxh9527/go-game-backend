@@ -213,6 +213,122 @@ func SetUserCtl(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: nil})
 }
 
+func GetRobotPolicy(ctx *gin.Context) {
+	policy, err := dao.LoadRobotPolicy()
+	if err != nil {
+		zap.L().Error("load robot policy failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		return
+	}
+	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: policy})
+}
+
+func PutRobotPolicy(ctx *gin.Context) {
+	mode := strings.TrimSpace(ctx.Query("mode"))
+	if mode == "" {
+		mode = strings.TrimSpace(ctx.PostForm("mode"))
+	}
+	if mode == "" {
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if err := ctx.ShouldBindJSON(&body); err == nil {
+			mode = strings.TrimSpace(body.Mode)
+		}
+	}
+	if mode != "off" && mode != "on" {
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "mode 必须为 off 或 on", Data: nil})
+		return
+	}
+
+	policy, err := dao.LoadRobotPolicy()
+	if err != nil {
+		zap.L().Error("load robot policy failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		return
+	}
+	policy.Mode = mode
+
+	updatedBy := ""
+	if name, ok := ctx.Get("name"); ok {
+		if s, ok := name.(string); ok {
+			updatedBy = s
+		}
+	}
+
+	saved, err := dao.SaveRobotPolicy(policy, updatedBy)
+	if err != nil {
+		zap.L().Error("save robot policy failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		return
+	}
+	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: saved})
+}
+
+func GetPoolControlPolicy(ctx *gin.Context) {
+	policy, err := dao.LoadPoolControlPolicy()
+	if err != nil {
+		zap.L().Error("load pool control policy failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		return
+	}
+	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: policy})
+}
+
+func PutPoolControlPolicy(ctx *gin.Context) {
+	var body struct {
+		DefaultMode *string           `json:"defaultMode"`
+		Agents      map[string]string `json:"agents"`
+	}
+	if err := ctx.ShouldBindJSON(&body); err != nil {
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "参数错误", Data: nil})
+		return
+	}
+	if body.DefaultMode == nil && body.Agents == nil {
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "defaultMode 或 agents 至少提供一项", Data: nil})
+		return
+	}
+
+	policy, err := dao.LoadPoolControlPolicy()
+	if err != nil {
+		zap.L().Error("load pool control policy failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		return
+	}
+	if body.DefaultMode != nil {
+		mode, ok := dao.NormalizePoolControlMode(*body.DefaultMode)
+		if !ok {
+			ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "defaultMode 必须为 enforce 或 shadow", Data: nil})
+			return
+		}
+		policy.DefaultMode = mode
+	}
+	if body.Agents != nil {
+		for _, v := range body.Agents {
+			if _, ok := dao.NormalizePoolControlMode(v); !ok {
+				ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "agents 模式必须为 enforce 或 shadow", Data: nil})
+				return
+			}
+		}
+		policy.Agents = body.Agents
+	}
+
+	updatedBy := ""
+	if name, ok := ctx.Get("name"); ok {
+		if s, ok := name.(string); ok {
+			updatedBy = s
+		}
+	}
+
+	saved, err := dao.SavePoolControlPolicy(policy, updatedBy)
+	if err != nil {
+		zap.L().Error("save pool control policy failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		return
+	}
+	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: saved})
+}
+
 func hourDataCombineEff(result []*view.UserGameDataByHourItem) []*view.UserGameDataByHourEff {
 	tmp := make(map[int64]float64)
 	for _, t := range result {

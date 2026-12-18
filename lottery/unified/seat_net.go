@@ -30,7 +30,16 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 		}
 		return resp
 	}
-	if d.rds == nil || round.State != string(financeStateBetting) || round.Reservation != nil || req.ReservationId != "" || req.OutcomeHash == "" || req.BetDigest != d.roundBetDigest(round) || !validSettlementCarries(round, req) {
+	d.expireRoundIfNeededLocked(round)
+	liabilityCap := d.isActiveLiabilityCap(round)
+	if d.rds == nil || req.OutcomeHash == "" || req.BetDigest != d.roundBetDigest(round) || !validSettlementCarries(round, req) {
+		return resp
+	}
+	if liabilityCap {
+		if round.State != string(financeStateReserved) || req.ReservationId == "" || req.ReservationId != round.Reservation.ReservationID {
+			return resp
+		}
+	} else if round.State != string(financeStateBetting) || round.Reservation != nil || req.ReservationId != "" {
 		return resp
 	}
 	active := map[string]*services.FinanceCarryBinding{}
@@ -61,7 +70,7 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 	}
 	terminal.State = string(financeStateSettled)
 	terminal.UpdatedAt = time.Now().Unix()
-	terminal.Settlement = &financeSettlement{SettlementID: req.SettlementId, BetDigest: req.BetDigest, OutcomeHash: req.OutcomeHash, Mode: financeModeSeatNet, Status: financeSettlementStatusCompleted, RequestHash: fingerprint, CompletedAt: time.Now().Unix()}
+	terminal.Settlement = &financeSettlement{SettlementID: req.SettlementId, Reservation: req.ReservationId, BetDigest: req.BetDigest, OutcomeHash: req.OutcomeHash, Mode: financeModeSeatNet, Status: financeSettlementStatusCompleted, RequestHash: fingerprint, CompletedAt: time.Now().Unix()}
 	for i, item := range req.Items {
 		if item == nil || item.Carry == nil {
 			return resp
@@ -117,7 +126,17 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 		resp.Code = services.ErrorCode_SYSTEM_ERROR
 		return resp
 	}
-	if !d.testSkipPoolSideEffects && !dao.AssumePoolSufficient {
+	if liabilityCap {
+		reserved, err := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
+		if err != nil {
+			resp.Code = services.ErrorCode_SYSTEM_ERROR
+			return resp
+		}
+		if totalNet.GreaterThan(reserved) {
+			resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
+			return resp
+		}
+	} else if !d.testSkipPoolSideEffects && !dao.AssumePoolSufficient {
 		funded, err := dao.CacheIns().CanFundSeatNet(int64(req.Agent), runtime.PoolSymbol, poolItem.Base, totalNet)
 		if err != nil {
 			resp.Code = services.ErrorCode_SYSTEM_ERROR
@@ -184,6 +203,15 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 		}
 	}
 	terminal.Settlement.PoolApplied = true
+	if liabilityCap {
+		if code := d.releaseReservationForSettlementLocked(terminal, terminal.Settlement, req.SettlementId, financeModeSeatNet); code != services.ErrorCode_OK {
+			resp.Code = code
+			return resp
+		}
+	}
+	if terminal.Reservation != nil {
+		terminal.Reservation.Status = string(financeStateSettled)
+	}
 	// Money and terminal snapshot already committed together. Statistics/ES retain
 	// their documented asynchronous boundary; do not replay transfers on error.
 	_ = d.saveRoundLocked(terminal)

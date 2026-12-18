@@ -43,6 +43,7 @@ type scratchTicket struct {
 	ClaimID         string  `json:"claimId"`
 	Digest          string  `json:"digest"`
 	OutcomeHash     string  `json:"outcomeHash"`
+	OutcomePending  bool    `json:"outcomePending"`
 	Record          string  `json:"record"`
 	Mirrored        bool    `json:"mirrored"`
 	SoldMirrored    bool    `json:"soldMirrored"`
@@ -106,10 +107,14 @@ func scratchReply(value any, err error) (*services.ScratchActionResponse, error)
 }
 
 func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, runtime *roundRuntime) (any, error) {
-	if input.RequestID == "" || len(input.Refs) == 0 || len(input.Refs) > 100 || len(input.Candidates) != 3 {
+	// Purchase only debits face value and creates pending ownership.
+	// Outcome / pool control happen per ticket at reveal.
+	if input.RequestID == "" || len(input.Refs) == 0 || len(input.Refs) > 100 {
 		return nil, fmt.Errorf("invalid scratch purchase")
 	}
-	fingerprint := scratchHash(input)
+	normalized := input
+	normalized.Candidates = nil
+	fingerprint := scratchHash(normalized)
 	if previous, err := d.rds.ScratchReceipt(input.ScratchScope, input.RequestID); err == nil {
 		return d.finishScratchIssue(ctx, previous, fingerprint, false, runtime, input.ScratchScope, input.RequestID)
 	} else if err != redis.Nil {
@@ -164,47 +169,6 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 		}
 	}
 	cost := input.Face * int64(len(serials))
-	control := &services.GetPoolControlDecisionRequest{RequestId: input.RequestID + ":decision", RoundId: input.RequestID, GameId: input.GameID, Agent: input.Agent, Level: input.Level, CurrencyType: input.Currency, UserId: input.UserID}
-	modes := map[string]bool{}
-	byID := map[string]scratchCandidate{}
-	for _, candidate := range input.Candidates {
-		if candidate.ID == "" || modes[candidate.Mode] || len(candidate.Tickets) != len(serials) || (candidate.Mode != "NATURAL" && candidate.Mode != "PLAYER_WIN" && candidate.Mode != "PLAYER_LOSE") {
-			return nil, fmt.Errorf("invalid scratch candidates")
-		}
-		modes[candidate.Mode] = true
-		if _, ok := byID[candidate.ID]; ok {
-			return nil, fmt.Errorf("duplicate candidate")
-		}
-		total := int64(0)
-		roundIDs := map[string]bool{}
-		for i, ticket := range candidate.Tickets {
-			if ticket.Serial != serials[i] || !scratchSafeID(ticket.RoundID, 100) || roundIDs[ticket.RoundID] || !scratchVersion(ticket.ReelVersion) {
-				return nil, fmt.Errorf("candidate ticket mismatch")
-			}
-			roundIDs[ticket.RoundID] = true
-			_, prize, _, err := scratchPrize(ticket.Mask, input.Face)
-			if err != nil {
-				return nil, err
-			}
-			total += prize
-		}
-		if candidate.Mode == "PLAYER_WIN" && total <= cost || candidate.Mode == "PLAYER_LOSE" && total >= cost {
-			return nil, fmt.Errorf("candidate economic mode mismatch")
-		}
-		control.Candidates = append(control.Candidates, &services.PoolControlCandidate{Id: candidate.ID, Mode: candidate.Mode, BetAmount: decimalFromCent(cost).StringFixed(2), Payout: decimalFromCent(total).StringFixed(2)})
-		byID[candidate.ID] = candidate
-	}
-	decision, err := d.GetPoolControlDecision(ctx, control)
-	if err != nil {
-		return nil, err
-	}
-	if decision.Code != services.ErrorCode_OK {
-		return nil, fmt.Errorf("pool decision rejected")
-	}
-	selected, ok := byID[decision.SelectedCandidateId]
-	if !ok {
-		return nil, fmt.Errorf("pool selected unknown candidate")
-	}
 	exchange, ok := config.CfgIns.GetExchange(input.Currency)
 	if !ok || !exchange.IsPositive() {
 		return nil, fmt.Errorf("currency exchange missing")
@@ -228,28 +192,35 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 	if !d.testSkipPoolSideEffects {
 		base = dao.CacheIns().FinanceBasePool(int64(input.Agent), runtime.PoolSymbol, item.Base)
 	}
+	// Zero payout reservation: purchase must not fail on high-prize pool pressure.
 	issue := dao.ScratchIssue{Fingerprint: fingerprint, BasePoolAfterBet: base.Add(totalBetCny).Sub(revenue).String(), PoolMember: fmt.Sprintf("%d_%s", input.Agent, runtime.PoolSymbol)}
 	newTickets := []any{}
-	for _, plan := range selected.Tickets {
-		count, win, tier, err := scratchPrize(plan.Mask, input.Face)
-		if err != nil {
-			return nil, err
+	for _, serial := range serials {
+		sum := sha256.Sum256([]byte(input.RequestID + "\n" + serial))
+		roundID := fmt.Sprintf("ggl-%x", sum[:16])
+		if !scratchSafeID(roundID, 100) {
+			return nil, fmt.Errorf("invalid generated round id")
 		}
-		ticket := &scratchTicket{Serial: plan.Serial, RoundID: plan.RoundID, UserID: input.UserID, Currency: input.Currency, Kind: input.Kind, Face: input.Face, Win: win, Mask: plan.Mask, Count: count, Multiplier: float64(win) / float64(input.Face), PrizeTier: tier, RoomID: input.RoomID, GameRoomID: input.GameRoomID, RoomType: input.RoomType, ReelVersion: plan.ReelVersion, DecisionID: decision.DecisionId, ClaimID: "scratch:" + plan.RoundID + ":claim"}
-		ticket.OutcomeHash = scratchHash(map[string]any{"serial": ticket.Serial, "face": ticket.Face, "mask": ticket.Mask, "reelVersion": ticket.ReelVersion})
-		record := map[string]any{"roomId": ticket.RoomID, "gameRoomId": ticket.GameRoomID, "roomType": ticket.RoomType, "serialNo": ticket.Serial, "faceValue": ticket.Face, "huMask": ticket.Mask, "huCount": ticket.Count, "multiplier": ticket.Multiplier, "amount": ticket.Win - ticket.Face, "reelVersion": ticket.ReelVersion, "decisionId": ticket.DecisionID}
+		ticket := &scratchTicket{
+			Serial: serial, RoundID: roundID, UserID: input.UserID, Currency: input.Currency, Kind: input.Kind,
+			Face: input.Face, Win: 0, Mask: nil, Count: 0, Multiplier: 0, PrizeTier: "NONE",
+			RoomID: input.RoomID, GameRoomID: input.GameRoomID, RoomType: input.RoomType,
+			OutcomePending: true, ClaimID: "scratch:" + roundID + ":claim",
+		}
+		ticket.OutcomeHash = scratchHash(map[string]any{"serial": ticket.Serial, "face": ticket.Face, "pending": true})
+		record := map[string]any{"roomId": ticket.RoomID, "gameRoomId": ticket.GameRoomID, "roomType": ticket.RoomType, "serialNo": ticket.Serial, "faceValue": ticket.Face, "huMask": []int{}, "huCount": 0, "multiplier": 0, "amount": -ticket.Face, "outcomePending": true}
 		rawRecord, _ := json.Marshal(record)
 		ticket.Record = string(rawRecord)
-		betID := plan.RoundID + ":rev:0:buy"
+		betID := roundID + ":rev:0:buy"
 		amount := decimalFromCent(input.Face)
 		cny := amount.Mul(exchange).Truncate(4)
-		payout := decimalFromCent(win).Mul(exchange).Truncate(4)
-		round := &financeRound{RoundID: plan.RoundID, Agent: input.Agent, GameID: input.GameID, Level: input.Level, Symbol: runtime.Symbol, PoolSymbol: runtime.PoolSymbol, State: string(financeStateReserved), Bets: map[string]*financeBetSnapshot{betID: {BetID: betID, UserID: input.UserID, CurrencyType: input.Currency, Amount: amount.StringFixed(2), AmountCNY: cny.String(), AgentEffectAmountCNY: cny.String(), AgentRevenueAmountCNY: cny.Mul(runtime.Revenue).Truncate(4).String(), Accepted: true, Status: financeBetStatusActive, Code: 0}}, Scratch: ticket, UpdatedAt: time.Now().Unix()}
+		round := &financeRound{RoundID: roundID, Agent: input.Agent, GameID: input.GameID, Level: input.Level, Symbol: runtime.Symbol, PoolSymbol: runtime.PoolSymbol, State: string(financeStateReserved), Bets: map[string]*financeBetSnapshot{betID: {BetID: betID, UserID: input.UserID, CurrencyType: input.Currency, Amount: amount.StringFixed(2), AmountCNY: cny.String(), AgentEffectAmountCNY: cny.String(), AgentRevenueAmountCNY: cny.Mul(runtime.Revenue).Truncate(4).String(), Accepted: true, Status: financeBetStatusActive, Code: 0}}, Scratch: ticket, UpdatedAt: time.Now().Unix()}
 		ticket.Digest = d.roundBetDigest(round)
-		resID := "scratch-res:" + plan.RoundID
-		round.Reservation = &financeReservation{RequestID: input.RequestID, ReservationID: resID, BetDigest: ticket.Digest, OutcomeHash: ticket.OutcomeHash, TotalPayoutCNY: payout.String(), Status: string(financeStateReserved), ExpiresAt: 0}
+		resID := "scratch-res:" + roundID
+		zeroPayout := decimal.Zero.String()
+		round.Reservation = &financeReservation{RequestID: input.RequestID, ReservationID: resID, BetDigest: ticket.Digest, OutcomeHash: ticket.OutcomeHash, TotalPayoutCNY: zeroPayout, Status: string(financeStateReserved), ExpiresAt: 0}
 		raw, _ := json.Marshal(round)
-		issue.Rounds = append(issue.Rounds, dao.ScratchIssuedRound{RoundID: plan.RoundID, Serial: plan.Serial, Raw: string(raw), ReservationID: resID, PayoutCNY: payout.String(), Ledger: dao.EncodeReservationLedger(dao.ReservationLedgerActive, payout.String(), "", plan.RoundID, int64(input.Agent), runtime.PoolSymbol, "", time.Now().Unix())})
+		issue.Rounds = append(issue.Rounds, dao.ScratchIssuedRound{RoundID: roundID, Serial: serial, Raw: string(raw), ReservationID: resID, PayoutCNY: zeroPayout, Ledger: dao.EncodeReservationLedger(dao.ReservationLedgerActive, zeroPayout, "", roundID, int64(input.Agent), runtime.PoolSymbol, "", time.Now().Unix())})
 		newTickets = append(newTickets, scratchPublic(ticket))
 	}
 	result, _ := json.Marshal(map[string]any{"code": 0, "purchaseMode": input.PurchaseMode, "newTickets": newTickets, "failedItems": []any{}})
@@ -353,6 +324,25 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 		return scratchReply(nil, fmt.Errorf("ticket owner mismatch"))
 	}
 	ticket := round.Scratch
+	if round.State == string(financeStateSettled) && ticket.Claimed {
+		d.roundLock.Unlock()
+		return d.scratchRevealResult(ctx, input, round)
+	}
+	if ticket.OutcomePending {
+		if err := d.applyScratchRevealOutcomeLocked(ctx, round, input); err != nil {
+			d.roundLock.Unlock()
+			return scratchReply(nil, err)
+		}
+		if err := d.saveRoundLocked(round); err != nil {
+			d.roundLock.Unlock()
+			return scratchReply(nil, err)
+		}
+		ticket = round.Scratch
+	}
+	if ticket.OutcomePending || len(ticket.Mask) != 20 || round.Reservation == nil {
+		d.roundLock.Unlock()
+		return scratchReply(nil, fmt.Errorf("scratch outcome not ready"))
+	}
 	request := &services.SettlementRequest{SettlementId: ticket.ClaimID, RoundId: id, GameId: round.GameID, Agent: round.Agent, Level: round.Level, ReservationId: round.Reservation.ReservationID, BetDigest: ticket.Digest, OutcomeHash: ticket.OutcomeHash, Mode: financeModeNormal, Items: []*services.SettlementItem{{UserId: ticket.UserID, CurrencyType: ticket.Currency, BetAmount: decimalFromCent(ticket.Face).StringFixed(2), Payout: decimalFromCent(ticket.Win).StringFixed(2), Profit: decimalFromCent(ticket.Win - ticket.Face).StringFixed(2), Pump: "0.00", Record: ticket.Record}}}
 	d.roundLock.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -381,6 +371,20 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 		return scratchReply(nil, err)
 	}
 	ticket.HistoryRecorded = true
+	return d.scratchRevealResultLocked(input, round)
+}
+
+func (d *LotteryService) scratchRevealResult(ctx context.Context, input scratchInput, round *financeRound) (*services.ScratchActionResponse, error) {
+	d.roundLock.Lock()
+	defer d.roundLock.Unlock()
+	if current, ok := d.loadRoundLocked(round.RoundID); ok {
+		round = current
+	}
+	return d.scratchRevealResultLocked(input, round)
+}
+
+func (d *LotteryService) scratchRevealResultLocked(input scratchInput, round *financeRound) (*services.ScratchActionResponse, error) {
+	ticket := round.Scratch
 	balance, code := d.getPlayerCurrency(input.UserID)
 	if code != services.ErrorCode_OK {
 		return scratchReply(nil, fmt.Errorf("balance query failed"))
@@ -389,7 +393,179 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 	if err != nil {
 		return scratchReply(nil, err)
 	}
-	return scratchReply(map[string]any{"code": 0, "serialFull": ticket.Serial, "faceValue": ticket.Face, "huCount": ticket.Count, "multiplier": ticket.Multiplier, "winAmount": ticket.Win, "prizeTier": ticket.PrizeTier, "huMask": ticket.Mask, "gglKind": strings.ToUpper(ticket.Kind), "walletAmount": balance, "accumulatedWinByKind": totals, "accumulatedWin": totals["GGL1"] + totals["GGL2"], "claimedAt": round.Settlement.CompletedAt * 1000, "purchaseRoomId": ticket.RoomID, "purchaseGameRoomId": ticket.GameRoomID, "finalReportStored": scratchDisplaySnapshotStored(round)}, nil)
+	claimedAt := ticket.ClaimedAt
+	if claimedAt == 0 && round.Settlement != nil {
+		claimedAt = round.Settlement.CompletedAt * 1000
+	}
+	return scratchReply(map[string]any{"code": 0, "serialFull": ticket.Serial, "faceValue": ticket.Face, "huCount": ticket.Count, "multiplier": ticket.Multiplier, "winAmount": ticket.Win, "prizeTier": ticket.PrizeTier, "huMask": ticket.Mask, "gglKind": strings.ToUpper(ticket.Kind), "walletAmount": balance, "accumulatedWinByKind": totals, "accumulatedWin": totals["GGL1"] + totals["GGL2"], "claimedAt": claimedAt, "purchaseRoomId": ticket.RoomID, "purchaseGameRoomId": ticket.GameRoomID, "finalReportStored": scratchDisplaySnapshotStored(round)}, nil)
+}
+
+// applyScratchRevealOutcomeLocked selects one reveal candidate via pool control and
+// locks mask/win/reservation. Caller must hold roundLock. Insufficient pool forces lose.
+func (d *LotteryService) applyScratchRevealOutcomeLocked(ctx context.Context, round *financeRound, input scratchInput) error {
+	ticket := round.Scratch
+	if ticket == nil || !ticket.OutcomePending {
+		return nil
+	}
+	if len(input.Candidates) < 2 || len(input.Candidates) > 3 {
+		return fmt.Errorf("reveal requires NATURAL and PLAYER_LOSE candidates")
+	}
+	modes := map[string]bool{}
+	byID := map[string]scratchCandidate{}
+	plans := map[string]scratchPlan{}
+	control := &services.GetPoolControlDecisionRequest{
+		RequestId: ticket.ClaimID + ":decision", RoundId: round.RoundID, GameId: round.GameID,
+		Agent: round.Agent, Level: round.Level, CurrencyType: ticket.Currency, UserId: ticket.UserID,
+	}
+	for _, candidate := range input.Candidates {
+		if candidate.ID == "" || modes[candidate.Mode] || len(candidate.Tickets) != 1 ||
+			(candidate.Mode != "NATURAL" && candidate.Mode != "PLAYER_WIN" && candidate.Mode != "PLAYER_LOSE") {
+			return fmt.Errorf("invalid reveal candidates")
+		}
+		modes[candidate.Mode] = true
+		if _, ok := byID[candidate.ID]; ok {
+			return fmt.Errorf("duplicate candidate")
+		}
+		plan := candidate.Tickets[0]
+		if plan.Serial != ticket.Serial || !scratchVersion(plan.ReelVersion) {
+			return fmt.Errorf("candidate ticket mismatch")
+		}
+		_, prize, _, err := scratchPrize(plan.Mask, ticket.Face)
+		if err != nil {
+			return err
+		}
+		if candidate.Mode == "PLAYER_WIN" && prize <= ticket.Face || candidate.Mode == "PLAYER_LOSE" && prize >= ticket.Face {
+			return fmt.Errorf("candidate economic mode mismatch")
+		}
+		control.Candidates = append(control.Candidates, &services.PoolControlCandidate{
+			Id: candidate.ID, Mode: candidate.Mode,
+			BetAmount: decimalFromCent(ticket.Face).StringFixed(2),
+			Payout:    decimalFromCent(prize).StringFixed(2),
+		})
+		byID[candidate.ID] = candidate
+		plans[candidate.ID] = plan
+	}
+	if !modes["NATURAL"] || !modes["PLAYER_LOSE"] {
+		return fmt.Errorf("reveal requires NATURAL and PLAYER_LOSE candidates")
+	}
+	decision, decisionErr := d.scratchPoolDecision(ctx, control)
+	selected, decisionID, ok := scratchSelectOrForceLose(byID, input.Candidates, ticket.ClaimID, decision, decisionErr)
+	if !ok {
+		return fmt.Errorf("scratch force-lose candidate missing")
+	}
+	plan := plans[selected.ID]
+	count, win, tier, err := scratchPrize(plan.Mask, ticket.Face)
+	if err != nil {
+		return err
+	}
+	exchange, ok := config.CfgIns.GetExchange(ticket.Currency)
+	if !ok || !exchange.IsPositive() {
+		return fmt.Errorf("currency exchange missing")
+	}
+	payoutCNY := decimalFromCent(win).Mul(exchange).Truncate(4)
+	if win > 0 {
+		if err := d.reserveScratchRevealPayoutLocked(round, payoutCNY); err != nil {
+			// Race: decision said affordable but reservation failed → treat as未中.
+			lose, loseOK := scratchForceLosePlan(byID, input.Candidates, plans)
+			if !loseOK {
+				return err
+			}
+			plan = lose.plan
+			decisionID = lose.decisionID
+			count, win, tier, err = scratchPrize(plan.Mask, ticket.Face)
+			if err != nil {
+				return err
+			}
+			payoutCNY = decimal.Zero
+			zap.L().Warn("scratch reveal reservation failed; forcing PLAYER_LOSE",
+				zap.String("roundId", round.RoundID),
+				zap.String("serial", ticket.Serial),
+				zap.Error(err),
+			)
+		}
+	}
+	ticket.Mask = append([]int(nil), plan.Mask...)
+	ticket.Count = count
+	ticket.Win = win
+	ticket.Multiplier = float64(win) / float64(ticket.Face)
+	ticket.PrizeTier = tier
+	ticket.ReelVersion = plan.ReelVersion
+	ticket.DecisionID = decisionID
+	ticket.OutcomePending = false
+	ticket.OutcomeHash = scratchHash(map[string]any{"serial": ticket.Serial, "face": ticket.Face, "mask": ticket.Mask, "reelVersion": ticket.ReelVersion})
+	record := map[string]any{"roomId": ticket.RoomID, "gameRoomId": ticket.GameRoomID, "roomType": ticket.RoomType, "serialNo": ticket.Serial, "faceValue": ticket.Face, "huMask": ticket.Mask, "huCount": ticket.Count, "multiplier": ticket.Multiplier, "amount": ticket.Win - ticket.Face, "reelVersion": ticket.ReelVersion, "decisionId": ticket.DecisionID}
+	rawRecord, _ := json.Marshal(record)
+	ticket.Record = string(rawRecord)
+	ticket.Mirrored = false
+	round.Reservation.OutcomeHash = ticket.OutcomeHash
+	round.Reservation.TotalPayoutCNY = payoutCNY.String()
+	return nil
+}
+
+func scratchForceLosePlan(byID map[string]scratchCandidate, candidates []scratchCandidate, plans map[string]scratchPlan) (struct {
+	plan       scratchPlan
+	decisionID string
+}, bool) {
+	for _, candidate := range candidates {
+		if candidate.Mode != "PLAYER_LOSE" {
+			continue
+		}
+		plan, ok := plans[candidate.ID]
+		if !ok {
+			if selected, exists := byID[candidate.ID]; exists && len(selected.Tickets) == 1 {
+				plan = selected.Tickets[0]
+				ok = true
+			}
+		}
+		if !ok {
+			continue
+		}
+		return struct {
+			plan       scratchPlan
+			decisionID string
+		}{plan: plan, decisionID: "scratch:force-lose"}, true
+	}
+	return struct {
+		plan       scratchPlan
+		decisionID string
+	}{}, false
+}
+
+func (d *LotteryService) reserveScratchRevealPayoutLocked(round *financeRound, payoutCNY decimal.Decimal) error {
+	if round.Reservation == nil {
+		return fmt.Errorf("scratch reservation missing")
+	}
+	oldAmount, err := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
+	if err != nil {
+		return err
+	}
+	if payoutCNY.Equal(oldAmount) {
+		return nil
+	}
+	if d.testSkipPoolSideEffects {
+		ok, adjustErr := d.rds.AdjustAgentReservedWithLedger(
+			int64(round.Agent), round.PoolSymbol, decimal.NewFromInt(1_000_000_000),
+			oldAmount, payoutCNY, round.Reservation.ReservationID, round.RoundID,
+		)
+		if adjustErr != nil {
+			return adjustErr
+		}
+		if !ok {
+			return fmt.Errorf("SCRATCH_POOL_INSUFFICIENT")
+		}
+		return nil
+	}
+	ok, adjustErr := dao.CacheIns().AdjustPoolReservationWithLedger(
+		int64(round.Agent), round.PoolSymbol, oldAmount, payoutCNY,
+		round.Reservation.ReservationID, round.RoundID,
+	)
+	if adjustErr != nil {
+		return adjustErr
+	}
+	if !ok {
+		return fmt.Errorf("SCRATCH_POOL_INSUFFICIENT")
+	}
+	return nil
 }
 func (d *LotteryService) ScratchAction(ctx context.Context, req *services.ScratchActionRequest) (response *services.ScratchActionResponse, transportErr error) {
 	defer func() {
@@ -714,6 +890,45 @@ func (d *LotteryService) mirrorScratch(ctx context.Context, round *financeRound)
 		return err
 	}
 	return nil
+}
+
+func (d *LotteryService) scratchPoolDecision(ctx context.Context, req *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error) {
+	if d.testScratchPoolDecision != nil {
+		return d.testScratchPoolDecision(ctx, req)
+	}
+	return d.GetPoolControlDecision(ctx, req)
+}
+
+// scratchSelectOrForceLose keeps reveal successful when pool decision fails:
+// lock the PLAYER_LOSE candidate instead of rejecting the paid ticket.
+func scratchSelectOrForceLose(
+	byID map[string]scratchCandidate,
+	candidates []scratchCandidate,
+	requestID string,
+	decision *services.GetPoolControlDecisionResponse,
+	decisionErr error,
+) (scratchCandidate, string, bool) {
+	if decisionErr == nil && decision != nil && decision.Code == services.ErrorCode_OK {
+		if selected, ok := byID[decision.SelectedCandidateId]; ok {
+			return selected, decision.DecisionId, true
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate.Mode != "PLAYER_LOSE" {
+			continue
+		}
+		decisionID := strings.TrimSpace(requestID) + ":force-lose"
+		if decisionID == ":force-lose" {
+			decisionID = "scratch:force-lose"
+		}
+		zap.L().Warn("scratch pool decision unavailable; forcing PLAYER_LOSE",
+			zap.Error(decisionErr),
+			zap.String("requestId", requestID),
+			zap.String("decisionId", decisionID),
+		)
+		return candidate, decisionID, true
+	}
+	return scratchCandidate{}, "", false
 }
 
 func (d *LotteryService) scratchSoldSerials(ctx context.Context, scope dao.ScratchScope, serials []string) (map[string]bool, error) {

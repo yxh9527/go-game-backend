@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 
 	"app/config"
+	"lottery/dao"
 
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
@@ -240,7 +242,7 @@ func (d *LotteryService) GetPoolControlDecision(
 		return resp, nil
 	}
 
-	_, code := d.resolveRuntime(req.Agent, req.GameId, req.Level)
+	runtime, code := d.resolveRuntime(req.Agent, req.GameId, req.Level)
 	if code != services.ErrorCode_OK {
 		resp.Code = code
 		resp.Reason = "INVALID_REQUEST"
@@ -273,9 +275,40 @@ func (d *LotteryService) GetPoolControlDecision(
 		return resp, nil
 	}
 
-	// Temporarily assume every validated candidate is affordable.
+	statsUserID := req.UserId
 	for i := range candidates {
-		candidates[i].Affordable = true
+		candidates[i].Affordable = d.canAffordRoundNetPayout(
+			req.Agent, statsUserID, runtime, candidates[i].BetCNY, candidates[i].PayoutCNY,
+		)
+	}
+
+	shadow := d.agentPoolControlMode(req.Agent) == dao.PoolControlModeShadow
+	realAffordable := make(map[string]bool, len(candidates))
+	if shadow {
+		for i := range candidates {
+			realAffordable[candidates[i].ID] = candidates[i].Affordable
+			candidates[i].Affordable = true
+		}
+	}
+
+	// FinanceBasePool = poolValue + item.Base，与 CanAffordAward 口径一致；取不到则留空。
+	if config.CfgIns != nil && dao.CacheIns() != nil {
+		item := config.CfgIns.GetPoolItem(int64(req.Agent), runtime.Symbol, runtime.Level)
+		if item != nil {
+			resp.PoolAvailableCny = decimalString(
+				dao.CacheIns().FinanceBasePool(int64(req.Agent), runtime.PoolSymbol, item.Base),
+			)
+		} else {
+			zap.L().Info("GetPoolControlDecision: pool snapshot skipped, no pool item",
+				zap.String("requestId", req.RequestId),
+				zap.String("symbol", runtime.Symbol),
+				zap.Uint32("level", runtime.Level),
+			)
+		}
+	} else {
+		zap.L().Info("GetPoolControlDecision: pool snapshot skipped, cache/config unavailable",
+			zap.String("requestId", req.RequestId),
+		)
 	}
 
 	selected, reason := selectPoolControlCandidate(candidates, req.PreferredMode)
@@ -284,6 +317,9 @@ func (d *LotteryService) GetPoolControlDecision(
 		resp.Reason = "NO_CANDIDATE"
 		return resp, nil
 	}
+	if shadow {
+		reason = reason + "/SHADOW"
+	}
 
 	resp.Mode = selected.Mode
 	resp.SelectedCandidateId = selected.ID
@@ -291,6 +327,13 @@ func (d *LotteryService) GetPoolControlDecision(
 	resp.SelectedNetPayoutCny = decimalString(selected.NetPayoutCNY)
 	resp.DecisionId = buildPoolControlDecisionID(req.RequestId, selected.ID, selected.Mode)
 	resp.Reason = reason
+
+	auditAffordable := selected.Affordable
+	if shadow {
+		if real, ok := realAffordable[selected.ID]; ok {
+			auditAffordable = real
+		}
+	}
 
 	zap.L().Info("GetPoolControlDecision",
 		zap.String("requestId", req.RequestId),
@@ -303,7 +346,56 @@ func (d *LotteryService) GetPoolControlDecision(
 		zap.String("reason", resp.Reason),
 		zap.String("netCny", resp.SelectedNetPayoutCny),
 		zap.String("poolCny", resp.PoolAvailableCny),
-		zap.Bool("affordable", selected.Affordable),
+		zap.Bool("affordable", auditAffordable),
+		zap.Bool("shadow", shadow),
 	)
+
+	d.enqueuePoolControlDecisionAudit(&dao.PoolControlDecisionLog{
+		Kind:                 dao.PoolControlDecisionKind,
+		DecisionId:           resp.DecisionId,
+		Reason:               resp.Reason,
+		RequestId:            req.RequestId,
+		RoundId:              req.RoundId,
+		GameId:               req.GameId,
+		Agent:                req.Agent,
+		Level:                req.Level,
+		Mode:                 resp.Mode,
+		SelectedCandidateId:  resp.SelectedCandidateId,
+		SelectedNetPayoutCny: resp.SelectedNetPayoutCny,
+		PoolAvailableCny:     resp.PoolAvailableCny,
+		Affordable:           auditAffordable,
+		Shadow:               shadow,
+		CandidateCount:       len(candidates),
+		Ts:                   time.Now().Unix(),
+	})
 	return resp, nil
+}
+
+func (d *LotteryService) agentPoolControlMode(agent uint32) string {
+	if d != nil && d.testPoolControlMode != nil {
+		return d.testPoolControlMode(agent)
+	}
+	return dao.AgentPoolControlMode(agent)
+}
+
+// enqueuePoolControlDecisionAudit 异步写决策审计；失败只日志，不阻塞/不影响 RPC。
+func (d *LotteryService) enqueuePoolControlDecisionAudit(log *dao.PoolControlDecisionLog) {
+	if d == nil || log == nil {
+		return
+	}
+	if d.testPoolControlAuditSink != nil {
+		d.testPoolControlAuditSink(log)
+		return
+	}
+	if d.es == nil || d.es.Client == nil {
+		return
+	}
+	go func(entry *dao.PoolControlDecisionLog) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				zap.L().Error("pool control decision audit panic", zap.Any("err", rec))
+			}
+		}()
+		d.es.AddPoolControlDecision(entry)
+	}(log)
 }

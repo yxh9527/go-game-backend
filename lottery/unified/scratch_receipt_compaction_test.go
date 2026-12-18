@@ -52,8 +52,7 @@ func TestDeliveredPurchaseRetryCannotResurrectAClaimedRoundAfterOneHourCleanup(t
 	if !response.Success {
 		t.Fatal(response)
 	}
-	claim := f.input
-	claim.Serial = serial
+	claim := f.revealInput(serial)
 	_, response = f.call("reveal", claim)
 	if !response.Success {
 		t.Fatal(response)

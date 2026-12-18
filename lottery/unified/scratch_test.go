@@ -44,6 +44,10 @@ func newScratchFixture(t *testing.T) *scratchFixture {
 		}
 		return &roundRuntime{AgentID: 7, GameID: 91061, Level: 1, Symbol: "test-scratch", PoolSymbol: "test-scratch_1", RoomType: 61}, services.ErrorCode_OK
 	}
+	// Scratch fixtures have no Redis pool cache; keep NATURAL affordable unless a test overrides.
+	f.svc.testCanAffordRoundNetPayout = func(uint32, uint32, *roundRuntime, decimal.Decimal, decimal.Decimal) bool {
+		return true
+	}
 	f.svc.testScratchMirror = func(r *financeRound) error {
 		if f.mirrorFailure {
 			return errors.New("mysql unavailable")
@@ -120,22 +124,51 @@ func (f *scratchFixture) purchase(book bool) (scratchInput, string) {
 		input.PurchaseMode = "FULL_BOOK"
 	}
 	input.Refs = []string{ref}
-	for i, mode := range []string{"NATURAL", "PLAYER_WIN", "PLAYER_LOSE"} {
-		candidate := scratchCandidate{ID: mode, Mode: mode}
-		count := []int{3, 4, 0}[i]
-		for n, serial := range serials {
-			mask := make([]int, 20)
-			for p := range mask {
-				mask[p] = 2
-				if p < count {
-					mask[p] = 1
-				}
-			}
-			candidate.Tickets = append(candidate.Tickets, scratchPlan{Serial: serial, RoundID: fmt.Sprintf("round-%s-%d-%d", ref, i, n), Mask: mask, ReelVersion: "0123456789012345678901234567890123456789012345678901234567890123"})
-		}
-		input.Candidates = append(input.Candidates, candidate)
-	}
 	return input, serials[0]
+}
+
+func scratchRevealMask(hitCount int) []int {
+	mask := make([]int, 20)
+	for i := range mask {
+		mask[i] = 2
+		if i < hitCount {
+			mask[i] = 1
+		}
+	}
+	return mask
+}
+
+const scratchTestReelVersion = "0123456789012345678901234567890123456789012345678901234567890123"
+
+// revealCandidates builds NATURAL(+optional WIN)+LOSE plans for one owned serial.
+func (f *scratchFixture) revealCandidates(serial string, naturalHits, loseHits int, withWin bool) []scratchCandidate {
+	f.t.Helper()
+	makeCandidate := func(id, mode string, hits int) scratchCandidate {
+		return scratchCandidate{
+			ID:   id,
+			Mode: mode,
+			Tickets: []scratchPlan{{
+				Serial: serial, RoundID: "ignored-" + id, Mask: scratchRevealMask(hits), ReelVersion: scratchTestReelVersion,
+			}},
+		}
+	}
+	out := []scratchCandidate{
+		makeCandidate("NATURAL", "NATURAL", naturalHits),
+		makeCandidate("PLAYER_LOSE", "PLAYER_LOSE", loseHits),
+	}
+	if withWin {
+		out = append(out, makeCandidate("PLAYER_WIN", "PLAYER_WIN", 4))
+	}
+	return out
+}
+
+func (f *scratchFixture) revealInput(serial string) scratchInput {
+	f.t.Helper()
+	claim := f.input
+	claim.Serial = serial
+	// Default: NATURAL wins 2x (3 hits → odds 200), LOSE is 0.
+	claim.Candidates = f.revealCandidates(serial, 3, 0, false)
+	return claim
 }
 func TestScratchPaidTicketLifecycleIsPrivatePersistentAndIdempotent(t *testing.T) {
 	f := newScratchFixture(t)
@@ -162,29 +195,30 @@ func TestScratchPaidTicketLifecycleIsPrivatePersistentAndIdempotent(t *testing.T
 		t.Fatal("paid unclaimed liability expired")
 	}
 	round.Reservation.ExpiresAt = 0
-	wrong := f.input
+	wrong := f.revealInput(serial)
 	wrong.UserID = 43
-	wrong.Serial = serial
 	_, response = f.call("reveal", wrong)
 	if response.Success || f.balance(43) != 100000 {
 		t.Fatal("another user claimed a ticket")
 	}
 	// Reconstruct the handler after sale, using only persisted Redis state.
 	old := f.svc
-	f.svc = &LotteryService{rds: f.rd, roundLock: &sync.RWMutex{}, rounds: map[string]*financeRound{}, testSkipPoolSideEffects: true, testResolveRuntime: old.testResolveRuntime, testScratchMirror: old.testScratchMirror, testScratchSold: old.testScratchSold}
+	f.svc = &LotteryService{rds: f.rd, roundLock: &sync.RWMutex{}, rounds: map[string]*financeRound{}, testSkipPoolSideEffects: true, testResolveRuntime: old.testResolveRuntime, testScratchMirror: old.testScratchMirror, testScratchSold: old.testScratchSold, testCanAffordRoundNetPayout: old.testCanAffordRoundNetPayout, testScratchPoolDecision: old.testScratchPoolDecision}
 	state, response := f.call("state", f.input)
 	if !response.Success || len(state["pendingTickets"].([]any)) != 1 {
 		t.Fatal("paid ticket did not survive handler reconstruction")
 	}
-	claim := f.input
-	claim.Serial = serial
-	claim.Face = 10000
+	claim := f.revealInput(serial)
 	data, response = f.call("reveal", claim)
 	if !response.Success {
 		t.Fatalf("claim: %+v", response)
 	}
 	if data["faceValue"] != float64(100) || data["winAmount"] != float64(200) || f.balance(42) != 100100 {
 		t.Fatalf("claim result %v balance %d", data, f.balance(42))
+	}
+	id, _ = f.rd.ScratchSerialRound(input.ScratchScope, serial)
+	if locked := f.svc.rounds[id]; locked == nil || locked.Scratch == nil || locked.Scratch.OutcomePending {
+		t.Fatal("reveal did not lock outcome")
 	}
 	_, response = f.call("reveal", claim)
 	if !response.Success || f.balance(42) != 100100 {
@@ -293,8 +327,7 @@ func TestPaidScratchTicketCannotBeMutatedByOrdinaryFinanceRPCs(t *testing.T) {
 	if before != after || f.balance(42) != 99900 || !reserved.Equal(f.rd.GetAgentReserved(7, "test-scratch_1")) {
 		t.Fatal("rejected mutation changed ownership, funds, or pool reservation")
 	}
-	claim := f.input
-	claim.Serial = serial
+	claim := f.revealInput(serial)
 	if _, response := f.call("reveal", claim); !response.Success || f.balance(42) != 100100 {
 		t.Fatal("rejected mutation blocked original prize", response)
 	}
@@ -318,16 +351,12 @@ func TestScratchWholeBookPurchaseIsAtomicAndMirrorFailureKeepsOwnership(t *testi
 		t.Fatal("mirror recovery redrew or recharged the book")
 	}
 	changed := input
-	changed.Candidates = append([]scratchCandidate(nil), input.Candidates...)
-	changed.Candidates[0].Tickets = append([]scratchPlan(nil), input.Candidates[0].Tickets...)
-	changed.Candidates[0].Tickets[0].Mask = append([]int(nil), input.Candidates[0].Tickets[0].Mask...)
-	changed.Candidates[0].Tickets[0].Mask[4] = 1
+	changed.Face = 200
 	_, response = f.call("issue", changed)
 	if response.Success || f.balance(42) != 98000 {
-		t.Fatal("same purchase ID accepted changed masks")
+		t.Fatal("same purchase ID accepted changed face value")
 	}
-	claim := f.input
-	claim.Serial = serial
+	claim := f.revealInput(serial)
 	f.mirrorFailure = true
 	_, response = f.call("reveal", claim)
 	if response.Success || f.balance(42) != 98200 {
@@ -352,7 +381,12 @@ func TestScratchSalePreflightDoesNotSpendReservedSeatChipsOrPartiallySell(t *tes
 		t.Fatal("failed purchase installed partial tickets")
 	}
 	f.client.Del(context.Background(), "gogame:cash-carry:7:42:CNY")
-	last := input.Candidates[0].Tickets[19].Serial
+	offers, err := f.rd.ScratchOfferMap(input.ScratchScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serials := offers[input.Refs[0]].Serials
+	last := serials[len(serials)-1]
 	f.client.Set(context.Background(), "gogame:scratch:sold:"+input.ScratchScope.Market()+":"+last, "other-owner", 0)
 	_, response = f.call("issue", input)
 	if response.Success || f.balance(42) != 100000 {
@@ -384,8 +418,7 @@ func TestScratchManualWholeRefundClosesTheTicketWithoutASecondClaim(t *testing.T
 	if len(ids) != 0 {
 		t.Fatal("refunded ticket still pending")
 	}
-	claim := f.input
-	claim.Serial = serial
+	claim := f.revealInput(serial)
 	_, response = f.call("reveal", claim)
 	if response.Success || f.balance(42) != 100000 {
 		t.Fatal("refunded ticket paid again")
@@ -406,6 +439,10 @@ func TestScratchRequiresOwnershipButTemporarilyAllowsInsufficientPool(t *testing
 	}
 	f.svc.testScratchMirror = mirror
 	config.CfgIns.Pool.Default["test-scratch"].Pool[1].Base = decimal.Zero
+	// Purchase no longer reserves prize liability, so a tight pool must still sell tickets.
+	f.svc.testCanAffordRoundNetPayout = func(_ uint32, _ uint32, _ *roundRuntime, bet, payout decimal.Decimal) bool {
+		return !payout.Sub(bet).IsPositive()
+	}
 	_, response = f.call("issue", input)
 	if !response.Success || f.balance(42) != 98000 {
 		t.Fatalf("low pool must not block an atomic book purchase: response=%+v balance=%d", response, f.balance(42))
@@ -413,5 +450,183 @@ func TestScratchRequiresOwnershipButTemporarilyAllowsInsufficientPool(t *testing
 	ids, _ := f.rd.ScratchPending(input.ScratchScope)
 	if len(ids) != 20 {
 		t.Fatal("successful purchase must preserve ticket ownership")
+	}
+	id := ids[0]
+	round := f.svc.rounds[id]
+	if round == nil || round.Scratch == nil || !round.Scratch.OutcomePending {
+		t.Fatal("purchase must leave outcome pending")
+	}
+	if !f.rd.GetAgentReserved(7, "test-scratch_1").IsZero() {
+		t.Fatal("purchase reserved prize liability")
+	}
+}
+
+func TestScratchRevealForceLoseWhenPoolDecisionFails(t *testing.T) {
+	f := newScratchFixture(t)
+	input, serial := f.purchase(false)
+	data, response := f.call("issue", input)
+	if !response.Success || f.balance(42) != 99900 {
+		t.Fatalf("purchase failed: %+v", response)
+	}
+	if len(data["newTickets"].([]any)) != 1 {
+		t.Fatal("expected one pending ticket")
+	}
+	id, err := f.rd.ScratchSerialRound(input.ScratchScope, serial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.svc.rounds[id].Scratch.OutcomePending {
+		t.Fatal("purchase locked outcome early")
+	}
+	loseMask := scratchRevealMask(0)
+	f.svc.testScratchPoolDecision = func(context.Context, *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error) {
+		return nil, errors.New("pool decision unavailable")
+	}
+	claim := f.revealInput(serial)
+	revealed, response := f.call("reveal", claim)
+	if !response.Success {
+		t.Fatalf("reveal after force-lose failed: %+v", response)
+	}
+	rawMask, _ := json.Marshal(revealed["huMask"])
+	wantMask, _ := json.Marshal(loseMask)
+	if string(rawMask) != string(wantMask) {
+		t.Fatalf("reveal mask: got %s want %s", rawMask, wantMask)
+	}
+	if revealed["winAmount"] != float64(0) || f.balance(42) != 99900 {
+		t.Fatalf("force-lose should keep stake: %v balance=%d", revealed, f.balance(42))
+	}
+	round := f.svc.rounds[id]
+	if round.Scratch.OutcomePending || !strings.Contains(round.Scratch.DecisionID, "force-lose") {
+		t.Fatalf("expected force-lose decision, pending=%v id=%q", round.Scratch.OutcomePending, round.Scratch.DecisionID)
+	}
+}
+
+func TestScratchRevealForceLoseWhenPoolDecisionReturnsUnknownCandidate(t *testing.T) {
+	f := newScratchFixture(t)
+	input, serial := f.purchase(false)
+	if _, response := f.call("issue", input); !response.Success {
+		t.Fatal(response)
+	}
+	f.svc.testScratchPoolDecision = func(context.Context, *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error) {
+		return &services.GetPoolControlDecisionResponse{
+			Code:                services.ErrorCode_OK,
+			SelectedCandidateId: "invented",
+			Mode:                "NATURAL",
+			DecisionId:          "bad-decision",
+			MaxPayout:           "99.00",
+		}, nil
+	}
+	claim := f.revealInput(serial)
+	revealed, response := f.call("reveal", claim)
+	if !response.Success {
+		t.Fatalf("unknown candidate should force lose reveal: %+v", response)
+	}
+	if revealed["winAmount"] != float64(0) || f.balance(42) != 99900 {
+		t.Fatalf("expected unpaid lose, got %v balance=%d", revealed, f.balance(42))
+	}
+	id, _ := f.rd.ScratchSerialRound(input.ScratchScope, serial)
+	round := f.svc.rounds[id]
+	if round.Scratch.Win != 0 || !strings.Contains(round.Scratch.DecisionID, "force-lose") {
+		t.Fatalf("expected force-lose ticket, win=%d decisionId=%q", round.Scratch.Win, round.Scratch.DecisionID)
+	}
+}
+
+func TestScratchRevealForceLoseWhenPoolDecisionCodeNotOK(t *testing.T) {
+	f := newScratchFixture(t)
+	input, serial := f.purchase(false)
+	if _, response := f.call("issue", input); !response.Success {
+		t.Fatal(response)
+	}
+	f.svc.testScratchPoolDecision = func(context.Context, *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error) {
+		return &services.GetPoolControlDecisionResponse{Code: services.ErrorCode_SYSTEM_ERROR, Reason: "INVALID_REQUEST"}, nil
+	}
+	claim := f.revealInput(serial)
+	revealed, response := f.call("reveal", claim)
+	if !response.Success {
+		t.Fatalf("non-OK decision should force lose reveal: %+v", response)
+	}
+	if revealed["winAmount"] != float64(0) {
+		t.Fatalf("expected lose, got %v", revealed)
+	}
+	id, _ := f.rd.ScratchSerialRound(input.ScratchScope, serial)
+	round := f.svc.rounds[id]
+	if round.Scratch.Win != 0 || !strings.Contains(round.Scratch.DecisionID, "force-lose") {
+		t.Fatalf("expected force-lose ticket, win=%d decisionId=%q", round.Scratch.Win, round.Scratch.DecisionID)
+	}
+}
+
+func TestScratchRevealAffordableNaturalPaysAndTightPoolForcesLose(t *testing.T) {
+	f := newScratchFixture(t)
+	input, serial := f.purchase(false)
+	if _, response := f.call("issue", input); !response.Success {
+		t.Fatal(response)
+	}
+	affordable := true
+	f.svc.testScratchPoolDecision = nil
+	f.svc.testCanAffordRoundNetPayout = func(_ uint32, _ uint32, _ *roundRuntime, bet, payout decimal.Decimal) bool {
+		if !affordable {
+			return !payout.Sub(bet).IsPositive()
+		}
+		return true
+	}
+	winReveal, response := f.call("reveal", f.revealInput(serial))
+	if !response.Success || winReveal["winAmount"] != float64(200) || f.balance(42) != 100100 {
+		t.Fatalf("affordable reveal should pay natural: %+v balance=%d", winReveal, f.balance(42))
+	}
+
+	second, serial2 := f.purchase(false)
+	if _, response = f.call("issue", second); !response.Success {
+		t.Fatal(response)
+	}
+	affordable = false
+	loseReveal, response := f.call("reveal", f.revealInput(serial2))
+	if !response.Success || loseReveal["winAmount"] != float64(0) || f.balance(42) != 100000 {
+		t.Fatalf("tight pool reveal must lose without refund: %+v balance=%d", loseReveal, f.balance(42))
+	}
+}
+
+func TestScratchBatchRevealJudgesEachTicketIndependently(t *testing.T) {
+	f := newScratchFixture(t)
+	firstInput, serial1 := f.purchase(false)
+	if _, response := f.call("issue", firstInput); !response.Success {
+		t.Fatal(response)
+	}
+	secondInput, serial2 := f.purchase(false)
+	if _, response := f.call("issue", secondInput); !response.Success {
+		t.Fatal(response)
+	}
+	if f.balance(42) != 99800 {
+		t.Fatalf("expected two face debits, balance=%d", f.balance(42))
+	}
+	decisions := 0
+	f.svc.testScratchPoolDecision = func(_ context.Context, req *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error) {
+		decisions++
+		selected := "NATURAL"
+		if decisions > 1 {
+			selected = "PLAYER_LOSE"
+		}
+		var payout string
+		for _, candidate := range req.Candidates {
+			if candidate.Id == selected {
+				payout = candidate.Payout
+				break
+			}
+		}
+		return &services.GetPoolControlDecisionResponse{
+			Code: services.ErrorCode_OK, SelectedCandidateId: selected, Mode: selected,
+			DecisionId: fmt.Sprintf("decision-%d", decisions), MaxPayout: payout,
+		}, nil
+	}
+	one, response := f.call("reveal", f.revealInput(serial1))
+	if !response.Success || one["winAmount"] != float64(200) {
+		t.Fatalf("first reveal should win: %+v", one)
+	}
+	two, response := f.call("reveal", f.revealInput(serial2))
+	if !response.Success || two["winAmount"] != float64(0) {
+		t.Fatalf("second reveal should lose independently: %+v", two)
+	}
+	// 100000 - 100 - 100 + 200 + 0
+	if f.balance(42) != 100000 {
+		t.Fatalf("independent reveals balance=%d", f.balance(42))
 	}
 }

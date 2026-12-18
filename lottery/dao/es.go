@@ -55,6 +55,45 @@ func (e *ESDao) Add(log *PoolRecordLog) {
 	}
 }
 
+// PoolControlDecisionKind 复用 pool_record_log 索引时的文档类型标记。
+const PoolControlDecisionKind = "pool_control_decision"
+
+// PoolControlDecisionLog 池控决策审计；写入 esindex.PoolRecordLog()，以 Kind 区分普通水池快照。
+type PoolControlDecisionLog struct {
+	Kind                 string `json:"kind"`
+	DecisionId           string `json:"decisionId"`
+	Reason               string `json:"reason"`
+	RequestId            string `json:"requestId"`
+	RoundId              string `json:"roundId"`
+	GameId               uint32 `json:"gameId"`
+	Agent                uint32 `json:"agent"`
+	Level                uint32 `json:"level"`
+	Mode                 string `json:"mode"`
+	SelectedCandidateId  string `json:"selectedCandidateId"`
+	SelectedNetPayoutCny string `json:"selectedNetPayoutCny"`
+	PoolAvailableCny     string `json:"poolAvailableCny"`
+	Affordable           bool   `json:"affordable"`
+	Shadow               bool   `json:"shadow"`
+	CandidateCount       int    `json:"candidateCount"`
+	Ts                   int64  `json:"ts"`
+}
+
+// AddPoolControlDecision 写入决策审计；无 client 或失败只打日志，不重试、不返回错误。
+func (e *ESDao) AddPoolControlDecision(log *PoolControlDecisionLog) {
+	if e == nil || e.Client == nil || log == nil {
+		return
+	}
+	if log.Kind == "" {
+		log.Kind = PoolControlDecisionKind
+	}
+	if _, err := e.Client.Index().Index(esindex.PoolRecordLog()).BodyJson(log).Do(context.Background()); err != nil {
+		zap.L().Error("pool control decision audit ES write failed", zap.Error(err),
+			zap.String("decisionId", log.DecisionId),
+			zap.String("requestId", log.RequestId),
+		)
+	}
+}
+
 func (esDao *ESDao) BulkRecordsSave(data []*entity.CacheRecordsReq) error {
 	if len(data) == 0 {
 		return nil

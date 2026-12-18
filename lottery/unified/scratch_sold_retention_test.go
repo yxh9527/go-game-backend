@@ -16,8 +16,7 @@ func TestScratchExpiredSoldKeyNeverAllowsResaleToAnyPlayerOrCurrency(t *testing.
 	if _, response := f.call("issue", input); !response.Success {
 		t.Fatal(response)
 	}
-	claim := f.input
-	claim.Serial = serial
+	claim := f.revealInput(serial)
 	if _, response := f.call("reveal", claim); !response.Success {
 		t.Fatal(response)
 	}
@@ -45,11 +44,6 @@ func TestScratchExpiredSoldKeyNeverAllowsResaleToAnyPlayerOrCurrency(t *testing.
 		json.Unmarshal(raw, &retry)
 		retry.ScratchScope = scope
 		retry.RequestID = fmt.Sprintf("new-resale-%d-%s", scope.UserID, scope.Currency)
-		for i := range retry.Candidates {
-			for n := range retry.Candidates[i].Tickets {
-				retry.Candidates[i].Tickets[n].RoundID += "-resale"
-			}
-		}
 		if err := f.rd.SaveScratchOffers(scope, map[string]dao.ScratchOffer{retry.Refs[0]: {Serials: []string{serial}, Expires: time.Now().Unix() + 60}}); err != nil {
 			t.Fatal(err)
 		}
@@ -126,8 +120,7 @@ func TestScratchLegacyTerminalTicketRequiresOwnershipConfirmationBeforeShortenin
 		if _, response := f.call("issue", input); !response.Success {
 			t.Fatal(response)
 		}
-		claim := f.input
-		claim.Serial = serial
+		claim := f.revealInput(serial)
 		if _, response := f.call("reveal", claim); !response.Success {
 			t.Fatal(response)
 		}

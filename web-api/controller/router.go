@@ -76,6 +76,7 @@ func CheckPermissions() gin.HandlerFunc {
 			}
 			c.Set("agentId", int64(loginInfo.AgentId))
 			c.Set("id", int64(loginInfo.Id))
+			c.Set("name", loginInfo.Name)
 		}
 	}
 }
@@ -148,6 +149,10 @@ func NewRouter(matchAdminToken ...string) *gin.Engine {
 	Register(g, "put", "/api/auth/v2/govern/player", v2.GovernEditPlayer, []ACCOUNT_TYPE{M})
 	Register(g, "get", "/api/auth/v2/govern/setUserCtl", v2.SetUserCtl, []ACCOUNT_TYPE{M})
 	Register(g, "get", "/api/auth/v2/govern/getUserCtl", v2.GetUserCtl, []ACCOUNT_TYPE{M})
+	Register(g, "get", "/api/auth/v2/govern/robotPolicy", v2.GetRobotPolicy, []ACCOUNT_TYPE{M})
+	Register(g, "put", "/api/auth/v2/govern/robotPolicy", v2.PutRobotPolicy, []ACCOUNT_TYPE{M})
+	Register(g, "get", "/api/auth/v2/govern/poolControlPolicy", v2.GetPoolControlPolicy, []ACCOUNT_TYPE{M})
+	Register(g, "put", "/api/auth/v2/govern/poolControlPolicy", v2.PutPoolControlPolicy, []ACCOUNT_TYPE{M})
 	Register(g, "get", "/api/auth/v2/govern/clearLock", v2.ClearPlayerLock, []ACCOUNT_TYPE{M})
 	Register(g, "get", "/api/auth/v2/stock/list", v2.StockList, []ACCOUNT_TYPE{M})
 	Register(g, "get", "/api/auth/v2/game/agent", v2.GameAgentList, []ACCOUNT_TYPE{M})
