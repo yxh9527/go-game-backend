@@ -5,9 +5,25 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestLegacyScratchSweepDoesNotLookUpAggregateInventory(t *testing.T) {
+	rd, client := retentionRedis(t)
+	ctx := context.Background()
+	key := "gogame:scratch:sold:7:91061:ticket"
+	id := ScratchSQLInventoryPrefix + strings.Repeat("a", 32) + "-00"
+	client.Set(ctx, key, id, 0)
+	_, changed, err := rd.RemoveProvenLegacyScratchSold(0, func(context.Context, ScratchScope, string, string, int64) (*ScratchRetiredOwner, error) {
+		t.Fatal("active aggregate serial must not hit the legacy SQL lookup")
+		return nil, nil
+	})
+	if err != nil || changed != 0 || client.Get(ctx, key).Val() != id {
+		t.Fatal("legacy sweep touched current inventory", err)
+	}
+}
 
 func TestLegacyScratchRetirementRequiresOriginalClaimedSQLTicket(t *testing.T) {
 	now := time.Now().Unix()

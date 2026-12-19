@@ -49,6 +49,8 @@ type scratchTicket struct {
 	SoldMirrored    bool    `json:"soldMirrored"`
 	HistoryRecorded bool    `json:"historyRecorded"`
 	PurchaseBalance int64   `json:"purchaseBalance"`
+	InventoryBatch  string  `json:"inventoryBatch,omitempty"`
+	InventoryClosed bool    `json:"inventoryClosed,omitempty"`
 }
 type scratchPlan struct {
 	RoundID     string `json:"roundId"`
@@ -107,6 +109,8 @@ func scratchReply(value any, err error) (*services.ScratchActionResponse, error)
 }
 
 func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, runtime *roundRuntime) (any, error) {
+	d.roundLock.Lock()
+	defer d.roundLock.Unlock()
 	// Purchase only debits face value and creates pending ownership.
 	// Outcome / pool control happen per ticket at reveal.
 	if input.RequestID == "" || len(input.Refs) == 0 || len(input.Refs) > 100 {
@@ -120,7 +124,7 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 	} else if err != redis.Nil {
 		return nil, err
 	}
-	if d.testScratchMirror == nil {
+	if d.testScratchMirror == nil && d.testScratchIssueBatch == nil && d.testScratchStockIssue == nil {
 		if err := d.db.ScratchStorageReady(ctx); err != nil {
 			return nil, err
 		}
@@ -143,11 +147,13 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 	}
 	serials := []string{}
 	seen := map[string]bool{}
+	direct := false
 	for _, ref := range input.Refs {
 		offer, ok := offers[ref]
 		if !ok || offer.Expires <= time.Now().Unix() || offer.Book != (input.PurchaseMode == "FULL_BOOK") {
 			return nil, fmt.Errorf("ticket offer expired")
 		}
+		direct = direct || offer.Direct
 		for _, serial := range offer.Serials {
 			if seen[serial] {
 				return nil, fmt.Errorf("overlapping ticket selection")
@@ -156,7 +162,7 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 			serials = append(serials, serial)
 		}
 	}
-	if len(serials) == 0 || len(serials) > 100 {
+	if len(serials) == 0 || len(serials) > dao.MaxScratchInventoryTickets {
 		return nil, fmt.Errorf("invalid ticket quantity")
 	}
 	sold, err := d.scratchSoldSerials(ctx, input.ScratchScope, serials)
@@ -195,9 +201,22 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 	// Zero payout reservation: purchase must not fail on high-prize pool pressure.
 	issue := dao.ScratchIssue{Fingerprint: fingerprint, BasePoolAfterBet: base.Add(totalBetCny).Sub(revenue).String(), PoolMember: fmt.Sprintf("%d_%s", input.Agent, runtime.PoolSymbol)}
 	newTickets := []any{}
-	for _, serial := range serials {
+	var inventory dao.ScratchInventoryBatch
+	if !direct || len(serials) != 1 {
+		sum := sha256.Sum256([]byte(input.Key() + "\n" + input.RequestID + "\n" + serials[0]))
+		inventory = dao.ScratchInventoryBatch{ID: fmt.Sprintf("%s%x", dao.ScratchSQLInventoryPrefix, sum[:16]), RequestID: input.RequestID, Serials: serials, FullBook: input.PurchaseMode == "FULL_BOOK"}
+	}
+	for index, serial := range serials {
 		sum := sha256.Sum256([]byte(input.RequestID + "\n" + serial))
 		roundID := fmt.Sprintf("ggl-%x", sum[:16])
+		if inventory.ID != "" {
+			roundID = scratchInventoryRoundID(inventory.ID, index)
+			if index > 0 {
+				issue.Rounds = append(issue.Rounds, dao.ScratchIssuedRound{RoundID: roundID, Serial: serial, PayoutCNY: "0"})
+				newTickets = append(newTickets, scratchPublic(&scratchTicket{Serial: serial, Face: input.Face, Kind: input.Kind}))
+				continue
+			}
+		}
 		if !scratchSafeID(roundID, 100) {
 			return nil, fmt.Errorf("invalid generated round id")
 		}
@@ -220,7 +239,13 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 		zeroPayout := decimal.Zero.String()
 		round.Reservation = &financeReservation{RequestID: input.RequestID, ReservationID: resID, BetDigest: ticket.Digest, OutcomeHash: ticket.OutcomeHash, TotalPayoutCNY: zeroPayout, Status: string(financeStateReserved), ExpiresAt: 0}
 		raw, _ := json.Marshal(round)
-		issue.Rounds = append(issue.Rounds, dao.ScratchIssuedRound{RoundID: roundID, Serial: serial, Raw: string(raw), ReservationID: resID, PayoutCNY: zeroPayout, Ledger: dao.EncodeReservationLedger(dao.ReservationLedgerActive, zeroPayout, "", roundID, int64(input.Agent), runtime.PoolSymbol, "", time.Now().Unix())})
+		issued := scratchIssuedRound(round, string(raw))
+		if inventory.ID != "" {
+			inventory.Template = raw
+			issued.Raw = ""
+			issued.Ledger = ""
+		}
+		issue.Rounds = append(issue.Rounds, issued)
 		newTickets = append(newTickets, scratchPublic(ticket))
 	}
 	result, _ := json.Marshal(map[string]any{"code": 0, "purchaseMode": input.PurchaseMode, "newTickets": newTickets, "failedItems": []any{}})
@@ -228,7 +253,12 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	receipt, err := d.rds.IssueScratch(input.ScratchScope, input.RequestID, issue, cash)
+	var receipt json.RawMessage
+	if inventory.ID != "" {
+		receipt, err = d.rds.IssueScratchInventory(ctx, input.ScratchScope, inventory, issue, cash)
+	} else {
+		receipt, err = d.rds.IssueScratch(input.ScratchScope, input.RequestID, issue, cash)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -236,10 +266,11 @@ func (d *LotteryService) issueScratch(ctx context.Context, input scratchInput, r
 }
 func (d *LotteryService) finishScratchIssue(ctx context.Context, raw, fingerprint string, fresh bool, runtime *roundRuntime, scope dao.ScratchScope, requestID string) (any, error) {
 	var receipt struct {
-		Fingerprint string         `json:"fingerprint"`
-		Result      map[string]any `json:"result"`
-		Rounds      []string       `json:"rounds"`
-		Confirmed   bool           `json:"deliveryConfirmed"`
+		Fingerprint    string         `json:"fingerprint"`
+		Result         map[string]any `json:"result"`
+		Rounds         []string       `json:"rounds"`
+		Confirmed      bool           `json:"deliveryConfirmed"`
+		InventoryBatch string         `json:"inventoryBatch"`
 	}
 	if json.Unmarshal([]byte(raw), &receipt) != nil || receipt.Fingerprint != fingerprint || receipt.Result == nil {
 		return nil, fmt.Errorf("purchase request changed")
@@ -249,6 +280,12 @@ func (d *LotteryService) finishScratchIssue(ctx context.Context, raw, fingerprin
 	if receipt.Confirmed {
 		if err := d.rds.CompactDeliveredScratchReceipt(ctx, scope, requestID, raw); err != nil {
 			zap.L().Error("delivered scratch receipt retention failed", zap.Uint32("agentId", scope.Agent), zap.Uint32("userId", scope.UserID), zap.Error(err))
+		}
+		return receipt.Result, nil
+	}
+	if receipt.InventoryBatch != "" {
+		if err := d.finishScratchInventoryIssue(ctx, scope, receipt.InventoryBatch, requestID, fresh, runtime); err != nil {
+			return nil, err
 		}
 		return receipt.Result, nil
 	}
@@ -282,24 +319,11 @@ func (d *LotteryService) finishScratchIssue(ctx context.Context, raw, fingerprin
 			return nil, fmt.Errorf("original paid ticket owner mismatch")
 		}
 		if fresh && !d.testSkipPoolSideEffects {
-			ticket := round.Scratch
-			exchange, _ := config.CfgIns.GetExchange(ticket.Currency)
-			bet := decimalFromCent(ticket.Face).Mul(exchange).Truncate(4)
-			dao.CacheIns().ApplyPoolChange(int64(round.Agent), ticket.UserID, round.PoolSymbol, ticket.Currency, round.RoundID, bet, decimal.Zero, bet.Mul(runtime.Revenue).Truncate(4))
-			d.SaveBill(round.Agent, ticket.UserID, decimalFromCent(ticket.Face).Neg(), decimalFromCent(ticket.PurchaseBalance).InexactFloat64(), runtime.Symbol, "scratch_purchase", ticket.Currency, round.RoundID)
+			d.accountScratchPurchase(round, runtime)
 		}
 	}
-	// Account for the entire already-committed book before a slow or failed SQL
-	// mirror can stop delivery. Receipt retries must not add those wagers again.
-	for _, encoded := range receipt.Rounds {
-		var snapshot financeRound
-		if err := json.Unmarshal([]byte(encoded), &snapshot); err != nil {
-			return nil, err
-		}
-		round := d.rounds[snapshot.RoundID]
-		if err := d.mirrorScratch(ctx, round); err != nil {
-			return nil, err
-		}
+	if err := d.mirrorScratchIssueLocked(ctx, scope, receipt.Rounds); err != nil {
+		return nil, err
 	}
 	if err := d.rds.CompactDeliveredScratchReceipt(ctx, scope, requestID, raw); err != nil {
 		// The purchase and SQL ownership delivery already succeeded. A cache
@@ -319,11 +343,25 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 		return scratchReply(nil, err)
 	}
 	round, ok := d.loadRoundLocked(id)
+	if !ok {
+		if err := d.openScratchInventoryLocked(ctx, input.ScratchScope, id, input.Serial); err != nil {
+			d.roundLock.Unlock()
+			return scratchReply(nil, err)
+		}
+		round, ok = d.loadRoundLocked(id)
+	}
 	if !ok || round.Scratch == nil || round.Agent != input.Agent || round.GameID != input.GameID || round.Scratch.UserID != input.UserID || round.Scratch.Currency != input.Currency {
 		d.roundLock.Unlock()
 		return scratchReply(nil, fmt.Errorf("ticket owner mismatch"))
 	}
 	ticket := round.Scratch
+	if round.State == string(financeStateSettled) && dao.UsesScratchSQLInventory(ticket.InventoryBatch) {
+		defer d.roundLock.Unlock()
+		if err := d.finishScratchSQLStockLocked(ctx, round, true); err != nil {
+			return scratchReply(nil, err)
+		}
+		return d.scratchRevealResultLocked(input, round)
+	}
 	if round.State == string(financeStateSettled) && ticket.Claimed {
 		d.roundLock.Unlock()
 		return d.scratchRevealResult(ctx, input, round)
@@ -364,7 +402,16 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 	d.roundLock.Lock()
 	defer d.roundLock.Unlock()
 	round = d.rounds[id]
+	if round == nil || round.Scratch == nil {
+		return scratchReply(nil, fmt.Errorf("settled scratch round missing"))
+	}
 	ticket = round.Scratch
+	if dao.UsesScratchSQLInventory(ticket.InventoryBatch) {
+		if err = d.finishScratchSQLStockLocked(ctx, round, true); err != nil {
+			return scratchReply(nil, err)
+		}
+		return d.scratchRevealResultLocked(input, round)
+	}
 	if !ticket.Claimed {
 		ticket.Claimed = true
 		ticket.ClaimedAt = round.Settlement.CompletedAt * 1000
@@ -731,6 +778,10 @@ func (d *LotteryService) ScratchAction(ctx context.Context, req *services.Scratc
 	if req.Operation == "reveal" {
 		return d.revealScratch(ctx, input)
 	}
+	if req.Operation == "issue" {
+		value, err := d.issueScratch(ctx, input, runtime)
+		return scratchReply(value, err)
+	}
 	d.roundLock.Lock()
 	defer d.roundLock.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -742,9 +793,6 @@ func (d *LotteryService) ScratchAction(ctx context.Context, req *services.Scratc
 		return scratchReply(value, err)
 	case "search", "allocate":
 		value, err := d.searchScratch(ctx, input, req.Operation == "allocate")
-		return scratchReply(value, err)
-	case "issue":
-		value, err := d.issueScratch(ctx, input, runtime)
 		return scratchReply(value, err)
 	}
 	return &services.ScratchActionResponse{Code: services.ErrorCode_PARAMS_INVALID, Reason: "INVALID_OPERATION"}, nil
@@ -758,17 +806,104 @@ func (d *LotteryService) scratchState(ctx context.Context, input scratchInput) (
 		return nil, fmt.Errorf("invalid pending ticket count")
 	}
 	pending := []any{}
+	compactIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, _, ok := scratchInventoryIdentity(id); ok && d.rounds[id] == nil {
+			compactIDs = append(compactIDs, id)
+		}
+	}
+	materialized, err := d.rds.ScratchMaterializedBatch(ctx, compactIDs)
+	if err != nil {
+		return nil, err
+	}
+	batchIDs := make([]string, 0, len(compactIDs))
+	seen := map[string]bool{}
+	for _, id := range compactIDs {
+		if materialized[id] {
+			continue
+		}
+		batchID, _, _ := scratchInventoryIdentity(id)
+		if !seen[batchID] {
+			seen[batchID] = true
+			batchIDs = append(batchIDs, batchID)
+		}
+	}
+	inventories, err := d.rds.ReadScratchInventories(ctx, input.ScratchScope, batchIDs)
+	if err != nil {
+		return nil, err
+	}
+	recheck := false
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		round, ok := d.loadRoundLocked(id)
-		if !ok || round.Scratch == nil {
+		batchID, index, compact := scratchInventoryIdentity(id)
+		var round *financeRound
+		var ok bool
+		if !compact || d.rounds[id] != nil || materialized[id] || recheck {
+			round, ok = d.loadRoundLocked(id)
+		}
+		if !ok {
+			if !compact {
+				return nil, fmt.Errorf("paid ticket snapshot missing")
+			}
+			batch, found := inventories[batchID]
+			if !found {
+				batch, err = d.rds.ReadScratchInventory(ctx, input.ScratchScope, batchID)
+				if err == redis.Nil {
+					present, checkErr := d.rds.ScratchInventoryPending(ctx, input.ScratchScope, id)
+					if checkErr != nil {
+						return nil, checkErr
+					}
+					if !present {
+						continue
+					}
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+			if !batch.Delivered {
+				recheck = true
+				if err := d.deliverScratchInventoryLocked(ctx, input.ScratchScope, batch); err != nil {
+					return nil, err
+				}
+				batch.Delivered = true
+			}
+			inventories[batchID] = batch
+			// Only an interrupted delivery releases the lock and needs rechecking.
+			if recheck {
+				round, ok = d.loadRoundLocked(id)
+			}
+			if !ok {
+				if recheck {
+					present, err := d.rds.ScratchInventoryPending(ctx, input.ScratchScope, id)
+					if err != nil {
+						return nil, err
+					}
+					if !present {
+						continue
+					}
+				}
+				round, err = d.scratchInventoryRound(input.ScratchScope, batch, index)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if round.Scratch == nil {
 			return nil, fmt.Errorf("paid ticket snapshot missing")
 		}
 		ticket := round.Scratch
 		if ticket.UserID != input.UserID || ticket.Currency != input.Currency || round.Agent != input.Agent || round.GameID != input.GameID {
 			return nil, fmt.Errorf("ticket owner mismatch")
+		}
+		if dao.UsesScratchSQLInventory(ticket.InventoryBatch) &&
+			(round.State == string(financeStateSettled) || round.State == string(financeStateVoided)) {
+			if err := d.finishScratchSQLStockLocked(ctx, round, true); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if round.State == string(financeStateVoided) {
 			if !ticket.Refunded {
@@ -954,7 +1089,7 @@ func (d *LotteryService) searchScratch(ctx context.Context, input scratchInput, 
 			if !seen[ref] && len(offers) < 100 {
 				seen[ref] = true
 				matched = append(matched, ref)
-				offers[ref] = dao.ScratchOffer{Serials: values, Book: !direct && input.SearchType == "BOOK_TAIL", Expires: time.Now().Unix() + 60}
+				offers[ref] = dao.ScratchOffer{Serials: values, Book: !direct && input.SearchType == "BOOK_TAIL", Expires: time.Now().Unix() + 60, Direct: direct}
 			}
 		}
 		if direct {
@@ -993,6 +1128,70 @@ func scratchPrize(mask []int, face int64) (int, int64, string, error) {
 	}
 	return count, prize, tier, nil
 }
+func (d *LotteryService) finishScratchSQLStockLocked(ctx context.Context, round *financeRound, canUnlock bool) error {
+	ticket, settlement := round.Scratch, round.Settlement
+	if ticket.InventoryClosed {
+		return nil
+	}
+	revealed := round.State == string(financeStateSettled)
+	if settlement == nil || settlement.Status != financeSettlementStatusCompleted || settlement.CompletedAt <= 0 ||
+		(revealed && (settlement.Mode != financeModeNormal || ticket.OutcomePending)) ||
+		(!revealed && (round.State != string(financeStateVoided) || settlement.Mode != financeModeVoidRefund)) {
+		return fmt.Errorf("scratch inventory cannot close before a confirmed final payment")
+	}
+	id := round.RoundID
+	scope := dao.ScratchScope{Agent: round.Agent, GameID: round.GameID, UserID: ticket.UserID, Currency: ticket.Currency}
+	batch, index, ok := scratchInventoryIdentity(id)
+	if !ok || batch != ticket.InventoryBatch {
+		return fmt.Errorf("invalid terminal scratch inventory identity")
+	}
+	serial, at := ticket.Serial, settlement.CompletedAt
+	if d.testScratchMirror != nil && d.testScratchStockClose == nil {
+		copy, mirrored := *round, *ticket
+		copy.Scratch = &mirrored
+		mirrored.Claimed, mirrored.Refunded = revealed, !revealed
+		if revealed {
+			mirrored.ClaimedAt = at * 1000
+		}
+		if err := d.testScratchMirror(&copy); err != nil {
+			return err
+		}
+	} else {
+		write := d.db.ConsumeScratchInventoryTicket
+		if d.testScratchStockClose != nil {
+			write = d.testScratchStockClose
+		}
+		// Ordinary requests need not hold the global round lock through SQL.
+		// Expiry/startup callers retain it while walking the round map.
+		release := canUnlock && d.rounds[id] == round
+		err := func() error {
+			if release {
+				d.roundLock.Unlock()
+				defer d.roundLock.Lock()
+			}
+			return write(ctx, scope, batch, index, serial, at, revealed)
+		}()
+		if err != nil {
+			return err
+		}
+		if release && (d.rounds[id] != round || round.Scratch != ticket || round.Settlement != settlement || settlement.CompletedAt != at) {
+			return fmt.Errorf("scratch terminal snapshot changed during inventory update")
+		}
+	}
+	if ticket.InventoryClosed {
+		return nil
+	}
+	if err := d.rds.CompleteScratchSQLInventory(ctx, scope, id, serial, strings.ToUpper(ticket.Kind), ticket.Win, at, revealed); err != nil {
+		return err
+	}
+	ticket.InventoryClosed, ticket.Mirrored, ticket.SoldMirrored = true, true, true
+	ticket.Claimed, ticket.Refunded, ticket.HistoryRecorded = revealed, !revealed, revealed
+	if revealed {
+		ticket.ClaimedAt = at * 1000
+	}
+	return nil
+}
+
 func (d *LotteryService) mirrorScratch(ctx context.Context, round *financeRound) error {
 	if round.Scratch.Mirrored && round.Scratch.SoldMirrored {
 		return nil

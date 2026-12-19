@@ -108,6 +108,12 @@ func (rd *RedisDao) RemoveProvenLegacyScratchSold(cursor uint64, proof func(cont
 		if err != nil {
 			return next, changed, err
 		}
+		// Aggregate tickets retire their cache mapping atomically at inventory
+		// confirmation; the legacy terminal SQL detail is never written for
+		// them. Avoid even querying SQL for active unmaterialized stock.
+		if suffix := len(id) - 3; suffix > 0 && UsesScratchSQLInventory(id[:suffix]) {
+			continue
+		}
 		present, err := rd.cli.HExists(ctx, "lottery_finance_rounds", id).Result()
 		if err != nil {
 			return next, changed, err

@@ -254,6 +254,9 @@ type LotteryService struct {
 	// testSkipPoolSideEffects 仅测试使用：跳过奖池/账单副作用。
 	testSkipPoolSideEffects     bool
 	testScratchMirror           func(*financeRound) error
+	testScratchIssueBatch       func(context.Context, dao.ScratchScope, []string) error
+	testScratchStockIssue       func(context.Context, dao.ScratchScope, dao.ScratchInventoryBatch) error
+	testScratchStockClose       func(context.Context, dao.ScratchScope, string, int, string, int64, bool) error
 	testScratchSold             func(context.Context, dao.ScratchScope, []string) (map[string]bool, error)
 	testScratchPoolDecision     func(context.Context, *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error)
 	testResolveRuntime          func(uint32, uint32, uint32) (*roundRuntime, services.ErrorCode)
@@ -1228,6 +1231,17 @@ func (d *LotteryService) purgeRoundWithContextLocked(ctx context.Context, round 
 		return nil
 	}
 	if d.rds != nil {
+		if round.Scratch != nil && dao.UsesScratchSQLInventory(round.Scratch.InventoryBatch) &&
+			!round.Scratch.InventoryClosed {
+			// Do not erase the only terminal proof of outstanding inventory
+			// cleanup. Reconcile the mirror only; never replay a money request.
+			work, cancel := context.WithTimeout(ctx, time.Second)
+			err := d.finishScratchSQLStockLocked(work, round, false)
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
 		d.retainCompletedFinanceReceipts(ctx, round)
 		removed, err := d.rds.DeleteExpiredFinanceRound(ctx, round.RoundID, now, financeRoundRetainSeconds)
 		if err != nil {

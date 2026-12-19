@@ -30,6 +30,7 @@ type ScratchOffer struct {
 	Serials []string `json:"serials"`
 	Book    bool     `json:"book"`
 	Expires int64    `json:"expires"`
+	Direct  bool     `json:"direct,omitempty"`
 }
 
 func (rd *RedisDao) ScratchOfferMap(s ScratchScope) (map[string]ScratchOffer, error) {
@@ -96,7 +97,7 @@ func (rd *RedisDao) ScratchPending(s ScratchScope) ([]string, error) {
 	return rd.cli.SMembers(context.Background(), "gogame:scratch:pending:"+s.Key()).Result()
 }
 func (rd *RedisDao) DropScratchPending(s ScratchScope, roundID, serial string) error {
-	return rd.cli.Eval(context.Background(), dropScratchPendingScript, []string{"gogame:scratch:pending:" + s.Key(), "gogame:scratch:sold:" + s.Market() + ":" + serial, "lottery_finance_rounds"}, roundID, "", "", s.Agent, s.GameID, s.UserID, s.Currency, serial, time.Now().Unix()).Err()
+	return rd.cli.Eval(context.Background(), dropScratchPendingScript, []string{"gogame:scratch:pending:" + s.Key(), "gogame:scratch:sold:" + s.Market() + ":" + serial, "lottery_finance_rounds", scratchInventoryKey(s), scratchInventoryKey(s)}, roundID, "", "", s.Agent, s.GameID, s.UserID, s.Currency, serial, time.Now().Unix()).Err()
 }
 func (rd *RedisDao) ScratchReceipt(s ScratchScope, requestID string) (string, error) {
 	return rd.cli.Get(context.Background(), scratchBuyMarker(s, requestID)).Result()
@@ -179,20 +180,43 @@ func (gcm *GameCacheMgr) FinanceBasePool(agentID int64, symbol string, base deci
 
 const scratchFinishScript = scratchRetirementScript + `
 local function typ(k,t)local a=redis.call('TYPE',k).ok;if a~='none' and a~=t then error('SCRATCH_FINALIZE_TYPE')end end
-typ(KEYS[1],'set');typ(KEYS[2],'string');typ(KEYS[3],'hash');typ(KEYS[4],'hash')
+typ(KEYS[1],'set');typ(KEYS[2],'string');typ(KEYS[3],'hash');typ(KEYS[4],'hash');if KEYS[5] then typ(KEYS[5],'hash') end
 local round,ticket,remaining=scratchTerminal('SETTLED')
 if ticket.claimed~=true or string.upper(ticket.kind)~=ARGV[2] or tonumber(ticket.winAmount)~=tonumber(ARGV[3]) then return redis.error_reply('SCRATCH_CLAIM_MISMATCH') end
-if ticket.historyRecorded then redis.call('SREM',KEYS[1],ARGV[1]);retireScratchSold(remaining);return 1 end
+if ticket.historyRecorded then
+ local updated
+ if sqlScratchInventory(ticket) and not ticket.inventoryClosed then ticket.inventoryClosed=true;updated=cjson.encode(round) end
+ removeScratchPending(ticket,true);retireScratchSold(remaining)
+ if updated then redis.call('HSET',KEYS[3],ARGV[1],updated) end
+ return 1
+end
 local current=tonumber(redis.call('HGET',KEYS[4],ARGV[2]) or '0');local prize=tonumber(ARGV[3])
 if not current or current<0 or not prize or prize<0 or current>9007199254740991-prize then return redis.error_reply('SCRATCH_TOTAL_INVALID')end
-round.scratch.historyRecorded=true;round.scratch.claimed=true;round.scratch.mirrored=true;local updated=cjson.encode(round)
-redis.call('SREM',KEYS[1],ARGV[1]);retireScratchSold(remaining)
+round.scratch.historyRecorded=true;round.scratch.claimed=true;round.scratch.mirrored=true
+if sqlScratchInventory(ticket) then ticket.inventoryClosed=true end
+local updated=cjson.encode(round)
+removeScratchPending(ticket,true);retireScratchSold(remaining)
 redis.call('HSET',KEYS[3],ARGV[1],updated);redis.call('HSET',KEYS[4],ARGV[2],string.format('%.0f',current+prize))
 return 1
 `
 
 func (rd *RedisDao) FinishScratch(s ScratchScope, roundID, serial, kind string, prize int64) error {
-	return rd.cli.Eval(context.Background(), scratchFinishScript, []string{"gogame:scratch:pending:" + s.Key(), "gogame:scratch:sold:" + s.Market() + ":" + serial, "lottery_finance_rounds", fmt.Sprintf("gogame:scratch:accumulated:%d:%d:%s", s.Agent, s.UserID, s.Currency)}, roundID, kind, prize, s.Agent, s.GameID, s.UserID, s.Currency, serial, time.Now().Unix()).Err()
+	return rd.cli.Eval(context.Background(), scratchFinishScript, scratchFinishKeys(s, serial), roundID, kind, prize, s.Agent, s.GameID, s.UserID, s.Currency, serial, time.Now().Unix()).Err()
+}
+
+func scratchFinishKeys(s ScratchScope, serial string) []string {
+	return []string{"gogame:scratch:pending:" + s.Key(), "gogame:scratch:sold:" + s.Market() + ":" + serial, "lottery_finance_rounds", fmt.Sprintf("gogame:scratch:accumulated:%d:%d:%s", s.Agent, s.UserID, s.Currency), scratchInventoryKey(s)}
+}
+
+// CompleteScratchSQLInventory must only be called after the durable inventory
+// transaction succeeds. The script checks the original terminal confirmation
+// and marks it alongside consumption rather than rewriting the round snapshot.
+func (rd *RedisDao) CompleteScratchSQLInventory(ctx context.Context, s ScratchScope, roundID, serial, kind string, prize, completedAt int64, revealed bool) error {
+	script := dropScratchPendingScript
+	if revealed {
+		script = scratchFinishScript
+	}
+	return rd.cli.Eval(ctx, script, scratchFinishKeys(s, serial), roundID, kind, prize, s.Agent, s.GameID, s.UserID, s.Currency, serial, time.Now().Unix(), completedAt).Err()
 }
 func (rd *RedisDao) ScratchTotals(s ScratchScope) (map[string]int64, error) {
 	raw, err := rd.cli.HGetAll(context.Background(), fmt.Sprintf("gogame:scratch:accumulated:%d:%d:%s", s.Agent, s.UserID, s.Currency)).Result()

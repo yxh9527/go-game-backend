@@ -24,6 +24,8 @@ if not raw then redis.call('SREM',KEYS[2],ARGV[1]);return 1 end
 local ok,r=pcall(cjson.decode,raw)
 if not ok or type(r)~='table' then return redis.error_reply('INVALID_FINANCE_ROUND') end
 if r.state~='SETTLED' and r.state~='VOIDED' and r.state~='EXPIRED' then return 0 end
+if type(r.scratch)=='table' and type(r.scratch.inventoryBatch)=='string' and
+ string.sub(r.scratch.inventoryBatch,1,8)=='ggl-sql-' and r.scratch.inventoryClosed~=true then return 0 end
 local ref=tonumber(r.updatedAt) or 0
 if (r.state=='SETTLED' or r.state=='VOIDED') and type(r.settlement)=='table' and tonumber(r.settlement.completedAt) and tonumber(r.settlement.completedAt)>0 then
  ref=tonumber(r.settlement.completedAt)

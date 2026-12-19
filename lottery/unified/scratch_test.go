@@ -451,9 +451,13 @@ func TestScratchRequiresOwnershipButTemporarilyAllowsInsufficientPool(t *testing
 	if len(ids) != 20 {
 		t.Fatal("successful purchase must preserve ticket ownership")
 	}
-	id := ids[0]
-	round := f.svc.rounds[id]
-	if round == nil || round.Scratch == nil || !round.Scratch.OutcomePending {
+	batchID, index, ok := scratchInventoryIdentity(ids[0])
+	batch, err := f.rd.ReadScratchInventory(context.Background(), input.ScratchScope, batchID)
+	if !ok || err != nil {
+		t.Fatal("missing compact batch", err)
+	}
+	round, err := f.svc.scratchInventoryRound(input.ScratchScope, batch, index)
+	if err != nil || round == nil || !round.Scratch.OutcomePending || f.client.HLen(context.Background(), financeRoundHash).Val() != 0 {
 		t.Fatal("purchase must leave outcome pending")
 	}
 	if !f.rd.GetAgentReserved(7, "test-scratch_1").IsZero() {

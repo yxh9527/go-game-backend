@@ -203,6 +203,8 @@ func (dd *DBDao) GogameCall(ctx context.Context, operation, payload string) (any
 		return dd.gogamePublishMatches(ctx, payload)
 	case "smartTaskSave", "smartTaskList", "smartTaskControl", "smartTaskReadMany", "smartTaskBegin", "smartTaskResolve":
 		return dd.gogameSmartTask(ctx, operation, payload)
+	case "fairProofWriteBatch":
+		return dd.gogameFairProofBatch(ctx, payload)
 	case "fairProofWrite", "fairProofRead":
 		return dd.gogameFairProof(ctx, operation, payload)
 	case "issueTickets", "deleteTicket":

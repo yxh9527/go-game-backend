@@ -41,10 +41,33 @@ func (rd *RedisDao) ShortenDeliveredScratchReceipts(cursor uint64) (uint64, int,
 			return next, changed, err
 		}
 		var receipt struct {
-			Confirmed bool  `json:"deliveryConfirmed"`
-			CreatedAt int64 `json:"createdAt"`
+			Confirmed      bool   `json:"deliveryConfirmed"`
+			CreatedAt      int64  `json:"createdAt"`
+			InventoryBatch string `json:"inventoryBatch"`
 		}
 		if json.Unmarshal([]byte(raw), &receipt) != nil {
+			continue
+		}
+		if !receipt.Confirmed && receipt.InventoryBatch != "" {
+			scope, ok := scannedScratchReceiptScope(key)
+			if !ok {
+				continue
+			}
+			batch, e := rd.ReadScratchInventory(ctx, scope, receipt.InventoryBatch)
+			if e == redis.Nil {
+				continue
+			}
+			if e != nil {
+				return next, changed, e
+			}
+			if !batch.Delivered || scratchBuyMarker(scope, batch.RequestID) != key {
+				continue
+			}
+			n, e := rd.cli.Eval(ctx, scratchInventoryDeliver, []string{scratchInventoryKey(scope), key}, batch.ID, batch.RequestID, time.Now().Unix(), raw).Int()
+			if e != nil {
+				return next, changed, e
+			}
+			changed += n
 			continue
 		}
 		if !receipt.Confirmed {

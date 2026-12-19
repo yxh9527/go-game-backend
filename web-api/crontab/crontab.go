@@ -57,16 +57,6 @@ func clearPool() {
 	}
 }
 
-// 清理数据
-func clearSettlementData() {
-	t := time.Now().Unix() - 3*30*24*60*60
-	zap.L().Debug("定时清理数据开始")
-	dao.Es().DeleteByQuery(esindex.Settlement()).Query(elastic.NewBoolQuery().Filter(elastic.NewRangeQuery("playedDate").Lte(t))).WaitForCompletion(false).Do(context.Background())
-	dao.Es().DeleteByQuery(esindex.FlowingWaterLegacy()).Query(elastic.NewBoolQuery().Filter(elastic.NewRangeQuery("beginTime").Lte(t))).WaitForCompletion(false).Do(context.Background())
-	dao.Es().DeleteByQuery(esindex.PoolRecordLog()).Query(elastic.NewBoolQuery().Filter(elastic.NewRangeQuery("beginTime").Lte(t))).WaitForCompletion(false).Do(context.Background())
-	zap.L().Debug("定时清理数据结束")
-}
-
 // 清理玩家日志
 func clearPlayerLog() {
 	dao.Mysql().Manager.Model(manager.UserScoreLog{}).Debug().Where("createtime<=?", time.Now().Unix()-10*24*60*60).Delete(manager.UserScoreLog{})

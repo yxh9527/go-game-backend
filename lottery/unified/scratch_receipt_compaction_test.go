@@ -20,7 +20,7 @@ func TestWholeScratchBookCompactsOnlyAfterEveryTicketOwnershipMirrorConfirms(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(before, `"rounds"`) || strings.Contains(before, `"deliveryConfirmed":true`) {
+	if !strings.Contains(before, `"inventoryBatch"`) || strings.Contains(before, `"deliveryConfirmed":true`) {
 		t.Fatal("unconfirmed batch discarded")
 	}
 	f.mirrorFailure = false
@@ -32,7 +32,7 @@ func TestWholeScratchBookCompactsOnlyAfterEveryTicketOwnershipMirrorConfirms(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(after, `"rounds"`) || !strings.Contains(after, `"deliveryConfirmed":true`) || len(after) >= len(before)/2 {
+	if strings.Contains(after, `"rounds"`) || !strings.Contains(after, `"deliveryConfirmed":true`) || strings.Contains(after, `"inventoryBatch"`) || len(after) >= len(before) {
 		t.Fatal("delivered book kept duplicate private snapshots", len(before), len(after))
 	}
 	f.svc.testScratchMirror = nil
@@ -101,12 +101,13 @@ func TestOldFullReceiptNeverRestoresMissingFinancialStateAndPartialSQLMirrorReta
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(original, `"rounds"`) || strings.Contains(original, `"deliveryConfirmed":true`) {
+	if !strings.Contains(original, `"inventoryBatch"`) || strings.Contains(original, `"deliveryConfirmed":true`) {
 		t.Fatal("partial SQL delivery compacted all ticket snapshots")
 	}
 	ids, _ := f.rd.ScratchPending(input.ScratchScope)
 	f.svc.rounds = map[string]*financeRound{}
-	f.client.HDel(context.Background(), financeRoundHash, ids[0])
+	batchID, _, _ := scratchInventoryIdentity(ids[0])
+	f.client.HDel(context.Background(), "gogame:scratch:inventory:"+input.Key(), batchID)
 	f.svc.testScratchMirror = mirror
 	_, response = f.call("issue", input)
 	if response.Success || f.balance(42) != 98000 || f.client.HExists(context.Background(), financeRoundHash, ids[0]).Val() {

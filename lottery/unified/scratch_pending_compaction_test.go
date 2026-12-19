@@ -21,6 +21,28 @@ func legacyFullPendingReceipt(t *testing.T, f *scratchFixture, input scratchInpu
 	if json.Unmarshal([]byte(original), &receipt) != nil {
 		t.Fatal("bad fixture receipt")
 	}
+	if batchID, ok := receipt["inventoryBatch"].(string); ok {
+		batch, e := f.rd.ReadScratchInventory(ctx, input.ScratchScope, batchID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		rounds := make([]any, 0, len(batch.Serials))
+		for index := range batch.Serials {
+			r, e := f.svc.scratchInventoryRound(input.ScratchScope, batch, index)
+			if e != nil {
+				t.Fatal(e)
+			}
+			r.Scratch.InventoryBatch = ""
+			raw, _ := json.Marshal(r)
+			rounds = append(rounds, string(raw))
+			if e = f.client.HSet(ctx, financeRoundHash, r.RoundID, string(raw)).Err(); e != nil {
+				t.Fatal(e)
+			}
+		}
+		delete(receipt, "inventoryBatch")
+		receipt["rounds"] = rounds
+		f.client.HDel(ctx, "gogame:scratch:inventory:"+input.Key(), batchID)
+	}
 	var rounds []string
 	for _, encoded := range receipt["rounds"].([]any) {
 		var ref struct {
@@ -58,29 +80,14 @@ func TestNewUnconfirmedBookReceiptHasNoPrivateFinancialSnapshotCopies(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(raw, "huMask") || strings.Contains(raw, "winAmount") || strings.Contains(raw, "bets") || strings.Contains(raw, "reservation") || !strings.Contains(raw, `"referencesOnly":true`) {
+	if strings.Contains(raw, "huMask") || strings.Contains(raw, "bets") || strings.Contains(raw, "reservation") || !strings.Contains(raw, `"inventoryBatch"`) || strings.Contains(raw, `"deliveryConfirmed":true`) {
 		t.Fatal("unconfirmed receipt duplicated private state", raw)
 	}
-	var receipt struct {
-		Rounds    []string `json:"rounds"`
-		Confirmed bool     `json:"deliveryConfirmed"`
+	if f.client.HLen(context.Background(), financeRoundHash).Val() != 0 {
+		t.Fatal("purchase materialized unplayed rounds")
 	}
-	json.Unmarshal([]byte(raw), &receipt)
-	if len(receipt.Rounds) != 20 || receipt.Confirmed {
-		t.Fatal("paid batch lost or falsely acknowledged")
-	}
-	// The previous finishScratchIssue reader expects rounds []string with a
-	// non-nil scratch object; these references preserve that contract.
-	for _, encoded := range receipt.Rounds {
-		var old financeRound
-		if json.Unmarshal([]byte(encoded), &old) != nil || old.Scratch == nil || old.RoundID == "" {
-			t.Fatal("old reader cannot decode identity reference")
-		}
-		stored, ok := f.svc.loadRoundLocked(old.RoundID)
-		// Purchase leaves outcome pending; 20-cell face is filled only at reveal.
-		if !ok || stored.Scratch == nil || stored.Scratch.Serial == "" || !stored.Scratch.OutcomePending {
-			t.Fatal("original financial state unavailable")
-		}
+	if ids, e := f.rd.ScratchPending(input.ScratchScope); e != nil || len(ids) != 20 {
+		t.Fatal("paid inventory missing", e)
 	}
 }
 
