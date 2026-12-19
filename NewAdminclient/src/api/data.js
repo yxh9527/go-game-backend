@@ -937,21 +937,12 @@ export const updateRobotPolicy = (params) =>
     },
   });
 
-export const getPoolControlPolicy = () =>
+export const getRobotPolicyAgents = (params) =>
   request({
-    url: "v2/govern/poolControlPolicy",
+    url: "v2/govern/robotPolicy/agents",
     method: "get",
     params: {
       token: getToken(),
+      ...params,
     },
-  });
-
-export const updatePoolControlPolicy = (payload) =>
-  request({
-    url: "v2/govern/poolControlPolicy",
-    method: "put",
-    params: {
-      token: getToken(),
-    },
-    data: payload,
   });

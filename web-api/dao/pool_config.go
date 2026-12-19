@@ -49,7 +49,7 @@ func SyncPoolConfigsToRedis() error {
 
 	pipe := RedisIns().Client.Pipeline()
 	for _, item := range poolConfigs {
-		if item.Key == "" {
+		if item.Key == "" || item.Key == RobotPolicyKey {
 			continue
 		}
 		pipe.Set(context.Background(), item.Key, item.Value, 0)

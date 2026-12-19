@@ -7,6 +7,7 @@ import (
 	"app/esindex"
 	"app/tables/manager"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -224,39 +225,54 @@ func GetRobotPolicy(ctx *gin.Context) {
 }
 
 func PutRobotPolicy(ctx *gin.Context) {
-	mode := strings.TrimSpace(ctx.Query("mode"))
-	if mode == "" {
-		mode = strings.TrimSpace(ctx.PostForm("mode"))
+	mode, hasMode := ctx.GetQuery("mode")
+	agent, hasAgent := ctx.GetQuery("agentId")
+	if !hasMode && !hasAgent {
+		mode, hasMode = ctx.GetPostForm("mode")
+		agent, hasAgent = ctx.GetPostForm("agentId")
 	}
-	if mode == "" {
+	if !hasMode && !hasAgent {
 		var body struct {
-			Mode string `json:"mode"`
+			Mode    string          `json:"mode"`
+			AgentID json.RawMessage `json:"agentId"`
 		}
 		if err := ctx.ShouldBindJSON(&body); err == nil {
-			mode = strings.TrimSpace(body.Mode)
+			mode = body.Mode
+			if body.AgentID != nil {
+				hasAgent = true
+				var id json.Number
+				if err := json.Unmarshal(body.AgentID, &id); err == nil {
+					agent = id.String()
+				}
+			}
 		}
 	}
-	if mode != "off" && mode != "on" {
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "mode 必须为 off 或 on", Data: nil})
+	mode = strings.TrimSpace(mode)
+	if mode != dao.RobotModeOff && mode != dao.RobotModeOn && !(hasAgent && mode == dao.RobotModeInherit) {
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusBadRequest, Msg: "无效的机器人模式"})
 		return
 	}
-
-	policy, err := dao.LoadRobotPolicy()
-	if err != nil {
-		zap.L().Error("load robot policy failed", zap.Error(err))
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
-		return
-	}
-	policy.Mode = mode
-
-	updatedBy := ""
-	if name, ok := ctx.Get("name"); ok {
-		if s, ok := name.(string); ok {
-			updatedBy = s
+	var agentID int64
+	if hasAgent {
+		var err error
+		agentID, err = strconv.ParseInt(strings.TrimSpace(agent), 10, 64)
+		if err != nil || agentID <= 0 {
+			ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusBadRequest, Msg: "无效的代理 ID"})
+			return
+		}
+		var count int64
+		if err := dao.Mysql().Manager.Model(&manager.Agent{}).Where("id = ? AND isDel = 0", agentID).Count(&count).Error; err != nil {
+			zap.L().Error("validate robot policy agent failed", zap.Error(err))
+			ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常"})
+			return
+		}
+		if count == 0 {
+			ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusNotFound, Msg: "代理不存在"})
+			return
 		}
 	}
 
-	saved, err := dao.SaveRobotPolicy(policy, updatedBy)
+	saved, err := dao.UpdateRobotPolicy(agentID, mode, ctx.GetString("name"))
 	if err != nil {
 		zap.L().Error("save robot policy failed", zap.Error(err))
 		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
@@ -265,68 +281,38 @@ func PutRobotPolicy(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: saved})
 }
 
-func GetPoolControlPolicy(ctx *gin.Context) {
-	policy, err := dao.LoadPoolControlPolicy()
-	if err != nil {
-		zap.L().Error("load pool control policy failed", zap.Error(err))
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
-		return
+func GetRobotPolicyAgents(ctx *gin.Context) {
+	page, _ := strconv.ParseInt(ctx.Query("page"), 10, 32)
+	if page < 1 {
+		page = 1
 	}
-	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: policy})
-}
-
-func PutPoolControlPolicy(ctx *gin.Context) {
-	var body struct {
-		DefaultMode *string           `json:"defaultMode"`
-		Agents      map[string]string `json:"agents"`
-	}
-	if err := ctx.ShouldBindJSON(&body); err != nil {
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "参数错误", Data: nil})
-		return
-	}
-	if body.DefaultMode == nil && body.Agents == nil {
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "defaultMode 或 agents 至少提供一项", Data: nil})
-		return
-	}
-
-	policy, err := dao.LoadPoolControlPolicy()
-	if err != nil {
-		zap.L().Error("load pool control policy failed", zap.Error(err))
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
-		return
-	}
-	if body.DefaultMode != nil {
-		mode, ok := dao.NormalizePoolControlMode(*body.DefaultMode)
-		if !ok {
-			ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "defaultMode 必须为 enforce 或 shadow", Data: nil})
-			return
-		}
-		policy.DefaultMode = mode
-	}
-	if body.Agents != nil {
-		for _, v := range body.Agents {
-			if _, ok := dao.NormalizePoolControlMode(v); !ok {
-				ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "agents 模式必须为 enforce 或 shadow", Data: nil})
-				return
-			}
-		}
-		policy.Agents = body.Agents
-	}
-
-	updatedBy := ""
-	if name, ok := ctx.Get("name"); ok {
-		if s, ok := name.(string); ok {
-			updatedBy = s
+	const pageSize = 20
+	search := strings.TrimSpace(ctx.Query("search"))
+	db := dao.Mysql().Manager.Model(&manager.Agent{}).Where("isDel = 0")
+	if search != "" {
+		if id, err := strconv.ParseInt(search, 10, 64); err == nil && id > 0 {
+			db = db.Where("(id = ? OR nickName LIKE ?)", id, "%"+search+"%")
+		} else {
+			db = db.Where("nickName LIKE ?", "%"+search+"%")
 		}
 	}
-
-	saved, err := dao.SavePoolControlPolicy(policy, updatedBy)
+	var total int64
+	agents := make([]struct {
+		ID       int64  `json:"id,string"`
+		NickName string `gorm:"column:nickName" json:"nickName"`
+	}, 0)
+	err := db.Count(&total).Error
+	if err == nil {
+		err = db.Select("id", "nickName").Order("id DESC").Offset(int((page - 1) * pageSize)).Limit(pageSize).Find(&agents).Error
+	}
 	if err != nil {
-		zap.L().Error("save pool control policy failed", zap.Error(err))
-		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常", Data: nil})
+		zap.L().Error("list robot policy agents failed", zap.Error(err))
+		ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusInternalServerError, Msg: "系统异常"})
 		return
 	}
-	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: saved})
+	ctx.JSON(http.StatusOK, &entity.Response{Code: http.StatusOK, Msg: "成功", Data: gin.H{
+		"agents": agents, "total": total, "pageSize": pageSize,
+	}})
 }
 
 func hourDataCombineEff(result []*view.UserGameDataByHourItem) []*view.UserGameDataByHourEff {

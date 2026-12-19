@@ -70,9 +70,6 @@ func run(cmd *cobra.Command, args []string) {
 	if err := dao.InitRobotPolicy(); err != nil {
 		panic(err)
 	}
-	if err := dao.InitPoolControlPolicy(); err != nil {
-		panic(err)
-	}
 
 	// Init in-memory configs from Redis.
 	dao.ConfigsInit()

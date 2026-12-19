@@ -73,7 +73,7 @@ type PoolControlDecisionLog struct {
 	SelectedNetPayoutCny string `json:"selectedNetPayoutCny"`
 	PoolAvailableCny     string `json:"poolAvailableCny"`
 	Affordable           bool   `json:"affordable"`
-	Shadow               bool   `json:"shadow"`
+	Shadow               bool   `json:"shadow"` // Legacy audit field; new decisions always use real affordability.
 	CandidateCount       int    `json:"candidateCount"`
 	Ts                   int64  `json:"ts"`
 }

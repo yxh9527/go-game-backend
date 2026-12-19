@@ -282,15 +282,6 @@ func (d *LotteryService) GetPoolControlDecision(
 		)
 	}
 
-	shadow := d.agentPoolControlMode(req.Agent) == dao.PoolControlModeShadow
-	realAffordable := make(map[string]bool, len(candidates))
-	if shadow {
-		for i := range candidates {
-			realAffordable[candidates[i].ID] = candidates[i].Affordable
-			candidates[i].Affordable = true
-		}
-	}
-
 	// FinanceBasePool = poolValue + item.Base，与 CanAffordAward 口径一致；取不到则留空。
 	if config.CfgIns != nil && dao.CacheIns() != nil {
 		item := config.CfgIns.GetPoolItem(int64(req.Agent), runtime.Symbol, runtime.Level)
@@ -317,9 +308,6 @@ func (d *LotteryService) GetPoolControlDecision(
 		resp.Reason = "NO_CANDIDATE"
 		return resp, nil
 	}
-	if shadow {
-		reason = reason + "/SHADOW"
-	}
 
 	resp.Mode = selected.Mode
 	resp.SelectedCandidateId = selected.ID
@@ -327,13 +315,6 @@ func (d *LotteryService) GetPoolControlDecision(
 	resp.SelectedNetPayoutCny = decimalString(selected.NetPayoutCNY)
 	resp.DecisionId = buildPoolControlDecisionID(req.RequestId, selected.ID, selected.Mode)
 	resp.Reason = reason
-
-	auditAffordable := selected.Affordable
-	if shadow {
-		if real, ok := realAffordable[selected.ID]; ok {
-			auditAffordable = real
-		}
-	}
 
 	zap.L().Info("GetPoolControlDecision",
 		zap.String("requestId", req.RequestId),
@@ -346,8 +327,7 @@ func (d *LotteryService) GetPoolControlDecision(
 		zap.String("reason", resp.Reason),
 		zap.String("netCny", resp.SelectedNetPayoutCny),
 		zap.String("poolCny", resp.PoolAvailableCny),
-		zap.Bool("affordable", auditAffordable),
-		zap.Bool("shadow", shadow),
+		zap.Bool("affordable", selected.Affordable),
 	)
 
 	d.enqueuePoolControlDecisionAudit(&dao.PoolControlDecisionLog{
@@ -363,19 +343,11 @@ func (d *LotteryService) GetPoolControlDecision(
 		SelectedCandidateId:  resp.SelectedCandidateId,
 		SelectedNetPayoutCny: resp.SelectedNetPayoutCny,
 		PoolAvailableCny:     resp.PoolAvailableCny,
-		Affordable:           auditAffordable,
-		Shadow:               shadow,
+		Affordable:           selected.Affordable,
 		CandidateCount:       len(candidates),
 		Ts:                   time.Now().Unix(),
 	})
 	return resp, nil
-}
-
-func (d *LotteryService) agentPoolControlMode(agent uint32) string {
-	if d != nil && d.testPoolControlMode != nil {
-		return d.testPoolControlMode(agent)
-	}
-	return dao.AgentPoolControlMode(agent)
 }
 
 // enqueuePoolControlDecisionAudit 异步写决策审计；失败只日志，不阻塞/不影响 RPC。

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"app/config"
 	"lottery/dao"
 
 	"github.com/shopspring/decimal"
@@ -141,7 +142,6 @@ func TestGetPoolControlDecisionFallsBackToLoseWhenPoolTight(t *testing.T) {
 		testCanAffordRoundNetPayout: func(_ uint32, _ uint32, _ *roundRuntime, betCNY, payoutCNY decimal.Decimal) bool {
 			return !payoutCNY.Sub(betCNY).IsPositive()
 		},
-		testPoolControlMode: func(uint32) string { return dao.PoolControlModeEnforce },
 	}
 	resp, err := svc.GetPoolControlDecision(context.Background(), &services.GetPoolControlDecisionRequest{
 		RequestId:     "req-pool-tight",
@@ -173,90 +173,44 @@ func TestGetPoolControlDecisionFallsBackToLoseWhenPoolTight(t *testing.T) {
 	}
 }
 
-func TestGetPoolControlDecisionShadowSelectsPreferredWhenPoolTight(t *testing.T) {
-	runtime := &roundRuntime{AgentID: 7, GameID: 100, Level: 1, Symbol: "demo", PoolSymbol: "demo_1"}
-	var got *dao.PoolControlDecisionLog
-	svc := &LotteryService{
-		testResolveRuntime: func(uint32, uint32, uint32) (*roundRuntime, services.ErrorCode) {
-			return runtime, 0
-		},
-		testCanAffordRoundNetPayout: func(_ uint32, _ uint32, _ *roundRuntime, betCNY, payoutCNY decimal.Decimal) bool {
-			return !payoutCNY.Sub(betCNY).IsPositive()
-		},
-		testPoolControlMode: func(agent uint32) string {
-			if agent == 7 {
-				return dao.PoolControlModeShadow
+func TestGetPoolControlDecisionIgnoresLegacyShadowConfig(t *testing.T) {
+	svc, _, client, _ := newZeroPayoutFixture(t)
+	svc.testCanAffordRoundNetPayout = nil
+	// A zero base and no pool activity make all positive net payouts unaffordable.
+	config.CfgIns.Pool.Default["test-prepay"].Pool[1].Base = decimal.Zero
+	ctx := context.Background()
+	const key = "gogame:pool_control_policy"
+	for _, tc := range []struct{ name, policy, preferred string }{
+		{"agent override", `{"defaultMode":"enforce","agents":{"7":"shadow"}}`, "PLAYER_WIN"},
+		{"default shadow", `{"defaultMode":"shadow","agents":{}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := client.Set(ctx, key, tc.policy, 0).Err(); err != nil {
+				t.Fatal(err)
 			}
-			return dao.PoolControlModeEnforce
-		},
-		testPoolControlAuditSink: func(log *dao.PoolControlDecisionLog) {
-			got = log
-		},
-	}
-	resp, err := svc.GetPoolControlDecision(context.Background(), &services.GetPoolControlDecisionRequest{
-		RequestId:     "req-shadow-preferred",
-		GameId:        100,
-		Agent:         7,
-		Level:         1,
-		PreferredMode: "PLAYER_WIN",
-		Candidates: []*services.PoolControlCandidate{
-			{Id: "win", Mode: "PLAYER_WIN", BetAmount: "10", Payout: "50"},
-			{Id: "natural", Mode: "NATURAL", BetAmount: "10", Payout: "12"},
-			{Id: "lose", Mode: "PLAYER_LOSE", BetAmount: "10", Payout: "0"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.Code != services.ErrorCode_OK {
-		t.Fatalf("code=%v reason=%s", resp.Code, resp.Reason)
-	}
-	if resp.SelectedCandidateId != "win" || resp.Mode != poolControlModePlayerWin {
-		t.Fatalf("shadow should pick preferred, got id=%s mode=%s reason=%s",
-			resp.SelectedCandidateId, resp.Mode, resp.Reason)
-	}
-	if !strings.HasSuffix(resp.Reason, "/SHADOW") {
-		t.Fatalf("expected /SHADOW suffix, got %s", resp.Reason)
-	}
-	if got == nil || !got.Shadow || got.Affordable {
-		t.Fatalf("expected audit shadow=true affordable=false(real), got %+v", got)
-	}
-}
-
-func TestGetPoolControlDecisionShadowSelectsNaturalWithoutPreferred(t *testing.T) {
-	runtime := &roundRuntime{AgentID: 7, GameID: 100, Level: 1, Symbol: "demo", PoolSymbol: "demo_1"}
-	svc := &LotteryService{
-		testResolveRuntime: func(uint32, uint32, uint32) (*roundRuntime, services.ErrorCode) {
-			return runtime, 0
-		},
-		testCanAffordRoundNetPayout: func(_ uint32, _ uint32, _ *roundRuntime, betCNY, payoutCNY decimal.Decimal) bool {
-			return !payoutCNY.Sub(betCNY).IsPositive()
-		},
-		testPoolControlMode: func(uint32) string { return dao.PoolControlModeShadow },
-	}
-	resp, err := svc.GetPoolControlDecision(context.Background(), &services.GetPoolControlDecisionRequest{
-		RequestId: "req-shadow-natural",
-		GameId:    100,
-		Agent:     7,
-		Level:     1,
-		Candidates: []*services.PoolControlCandidate{
-			{Id: "win", Mode: "PLAYER_WIN", BetAmount: "10", Payout: "50"},
-			{Id: "natural", Mode: "NATURAL", BetAmount: "10", Payout: "12"},
-			{Id: "lose", Mode: "PLAYER_LOSE", BetAmount: "10", Payout: "0"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.Code != services.ErrorCode_OK {
-		t.Fatalf("code=%v reason=%s", resp.Code, resp.Reason)
-	}
-	if resp.SelectedCandidateId != "natural" || resp.Mode != poolControlModeNatural {
-		t.Fatalf("shadow should pick NATURAL, got id=%s mode=%s reason=%s",
-			resp.SelectedCandidateId, resp.Mode, resp.Reason)
-	}
-	if !strings.Contains(resp.Reason, "SHADOW") {
-		t.Fatalf("expected SHADOW in reason, got %s", resp.Reason)
+			var audit *dao.PoolControlDecisionLog
+			svc.testPoolControlAuditSink = func(log *dao.PoolControlDecisionLog) { audit = log }
+			t.Cleanup(func() { svc.testPoolControlAuditSink = nil })
+			resp, err := svc.GetPoolControlDecision(ctx, &services.GetPoolControlDecisionRequest{
+				RequestId: "legacy-shadow-" + tc.name,
+				GameId:    91002, Agent: 7, Level: 1, UserId: 42, PreferredMode: tc.preferred,
+				Candidates: []*services.PoolControlCandidate{
+					{Id: "win", Mode: "PLAYER_WIN", BetAmount: "10", Payout: "50"},
+					{Id: "natural", Mode: "NATURAL", BetAmount: "10", Payout: "12"},
+					{Id: "lose", Mode: "PLAYER_LOSE", BetAmount: "10", Payout: "0"},
+				},
+			})
+			if err != nil || resp.Code != services.ErrorCode_OK || resp.SelectedCandidateId != "lose" ||
+				resp.Mode != poolControlModePlayerLose || strings.Contains(resp.Reason, "SHADOW") {
+				t.Fatalf("legacy setting must not bypass affordability: resp=%+v err=%v", resp, err)
+			}
+			if audit == nil || audit.SelectedCandidateId != "lose" || audit.Shadow || !audit.Affordable {
+				t.Fatalf("audit must retain the real decision and affordability: %+v", audit)
+			}
+			if got, err := client.Get(ctx, key).Result(); err != nil || got != tc.policy {
+				t.Fatalf("read-only decision must leave legacy data untouched: got=%q err=%v", got, err)
+			}
+		})
 	}
 }
 

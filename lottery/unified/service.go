@@ -264,8 +264,6 @@ type LotteryService struct {
 	testFailNextReleaseWithLedger bool
 	// testPoolControlAuditSink 仅测试使用：拦截池控决策审计，避免真实 ES。
 	testPoolControlAuditSink func(*dao.PoolControlDecisionLog)
-	// testPoolControlMode 仅测试使用：覆盖按代理池控模式（enforce|shadow）。
-	testPoolControlMode func(agent uint32) string
 }
 
 type PoolChangeRecord struct {

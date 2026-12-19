@@ -219,15 +219,6 @@ export default [
         component: () => import("@/views/control/RobotPolicyPage.vue"),
       },
       {
-        path: "pool-control-policy",
-        name: "pool-control-policy",
-        meta: {
-          title: "池控灰度",
-          access: ["administrator", "operation"],
-        },
-        component: () => import("@/views/control/PoolControlPolicyPage.vue"),
-      },
-      {
         path: "website",
         name: "website",
         meta: {
