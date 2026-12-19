@@ -8,6 +8,7 @@ import (
 	"lottery/dao"
 	"micro_service/services"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -26,20 +27,62 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 			for _, result := range round.Settlement.Results {
 				resp.Items = append(resp.Items, d.buildSettlementResponse(result))
 			}
+			// 入账已成功但释放预留失败时，重放必须补完 ledger RELEASED，不能只回 SETTLED 留下 ACTIVE。
+			// 零池占用路径（Settlement.Reservation 为空）把旧预留给 expire，重放不得提前释放。
+			if !round.Settlement.ReleaseDone && round.Settlement.Reservation != "" &&
+				round.Reservation != nil &&
+				round.Reservation.Status == string(financeStateReserved) &&
+				round.Settlement.Reservation == round.Reservation.ReservationID {
+				if code := d.releaseReservationForSettlementLocked(round, round.Settlement, req.SettlementId, financeModeSeatNet); code != services.ErrorCode_OK {
+					resp.Code = code
+					return resp
+				}
+				round.Reservation.Status = string(financeStateSettled)
+				_ = d.saveRoundLocked(round)
+			}
 			return resp
 		}
 		return resp
 	}
 	d.expireRoundIfNeededLocked(round)
-	liabilityCap := d.isActiveLiabilityCap(round)
-	if d.rds == nil || req.OutcomeHash == "" || req.BetDigest != d.roundBetDigest(round) || !validSettlementCarries(round, req) {
+	needsPool, fundingOK := seatNetNeedsPositivePoolFunding(req)
+	if !fundingOK {
 		return resp
 	}
-	if liabilityCap {
-		if round.State != string(financeStateReserved) || req.ReservationId == "" || req.ReservationId != round.Reservation.ReservationID {
+	// LIABILITY_CAP 或精确 PrePay：带匹配 reservationId，或回执丢失时按本局唯一 RESERVED 预留，均可跳过 CanFund。
+	// 无需正池占用时：允许旧预留摘要/编号不同或已 EXPIRED，旧额度按原期限由 expire 释放。
+	reqReservationID := strings.TrimSpace(req.ReservationId)
+	activeReserved := round.Reservation != nil &&
+		round.Reservation.Status == string(financeStateReserved) &&
+		round.State == string(financeStateReserved)
+	hasActiveReservation := false
+	deferReservationExpire := false
+	reservationRef := reqReservationID
+	if activeReserved {
+		if reqReservationID == "" {
+			// 游戏服丢失 reservationId：本局仅有一条预留，按 roundId 安全采用。
+			hasActiveReservation = true
+			reservationRef = round.Reservation.ReservationID
+		} else if reqReservationID == round.Reservation.ReservationID {
+			hasActiveReservation = true
+		} else if !needsPool {
+			deferReservationExpire = true
+			reservationRef = ""
+		} else {
 			return resp
 		}
-	} else if round.State != string(financeStateBetting) || round.Reservation != nil || req.ReservationId != "" {
+	} else if round.State == string(financeStateBetting) &&
+		(round.Reservation == nil || round.Reservation.Status != string(financeStateReserved)) &&
+		reqReservationID == "" {
+		// 无预留路径。
+	} else if !needsPool && (round.State == string(financeStateExpired) ||
+		(round.Reservation != nil && round.Reservation.Status == string(financeStateExpired))) &&
+		reqReservationID == "" {
+		reservationRef = ""
+	} else {
+		return resp
+	}
+	if d.rds == nil || req.OutcomeHash == "" || req.BetDigest != d.roundBetDigest(round) || !validSettlementCarries(round, req) {
 		return resp
 	}
 	active := map[string]*services.FinanceCarryBinding{}
@@ -70,7 +113,7 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 	}
 	terminal.State = string(financeStateSettled)
 	terminal.UpdatedAt = time.Now().Unix()
-	terminal.Settlement = &financeSettlement{SettlementID: req.SettlementId, Reservation: req.ReservationId, BetDigest: req.BetDigest, OutcomeHash: req.OutcomeHash, Mode: financeModeSeatNet, Status: financeSettlementStatusCompleted, RequestHash: fingerprint, CompletedAt: time.Now().Unix()}
+	terminal.Settlement = &financeSettlement{SettlementID: req.SettlementId, Reservation: reservationRef, BetDigest: req.BetDigest, OutcomeHash: req.OutcomeHash, Mode: financeModeSeatNet, Status: financeSettlementStatusCompleted, RequestHash: fingerprint, CompletedAt: time.Now().Unix()}
 	for i, item := range req.Items {
 		if item == nil || item.Carry == nil {
 			return resp
@@ -126,17 +169,31 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 		resp.Code = services.ErrorCode_SYSTEM_ERROR
 		return resp
 	}
-	if liabilityCap {
-		reserved, err := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
-		if err != nil {
-			resp.Code = services.ErrorCode_SYSTEM_ERROR
-			return resp
+	if hasActiveReservation {
+		// 精确预留：outcomeHash 必须与预留一致；缺 reservationId 回执丢失路径同样适用。
+		// LIABILITY_CAP 仍允许上限内不同摘要。
+		// 无需正池占用且摘要不同：改为按原期限 expire，不阻断结算。
+		if round.Reservation.Mode != reservationModeLiabilityCap &&
+			req.OutcomeHash != round.Reservation.OutcomeHash {
+			if needsPool {
+				return resp
+			}
+			hasActiveReservation = false
+			deferReservationExpire = true
+			reservationRef = ""
+			terminal.Settlement.Reservation = ""
+		} else {
+			reserved, err := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
+			if err != nil {
+				resp.Code = services.ErrorCode_SYSTEM_ERROR
+				return resp
+			}
+			if totalNet.GreaterThan(reserved) {
+				resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
+				return resp
+			}
 		}
-		if totalNet.GreaterThan(reserved) {
-			resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
-			return resp
-		}
-	} else if !d.testSkipPoolSideEffects && !dao.AssumePoolSufficient {
+	} else if needsPool && !d.testSkipPoolSideEffects && !dao.AssumePoolSufficient {
 		funded, err := dao.CacheIns().CanFundSeatNet(int64(req.Agent), runtime.PoolSymbol, poolItem.Base, totalNet)
 		if err != nil {
 			resp.Code = services.ErrorCode_SYSTEM_ERROR
@@ -203,13 +260,14 @@ func (d *LotteryService) settleSeatNetLocked(round *financeRound, runtime *round
 		}
 	}
 	terminal.Settlement.PoolApplied = true
-	if liabilityCap {
+	if hasActiveReservation && !deferReservationExpire {
 		if code := d.releaseReservationForSettlementLocked(terminal, terminal.Settlement, req.SettlementId, financeModeSeatNet); code != services.ErrorCode_OK {
 			resp.Code = code
 			return resp
 		}
 	}
-	if terminal.Reservation != nil {
+	if terminal.Reservation != nil && !deferReservationExpire &&
+		(terminal.Reservation.Status == string(financeStateReserved) || terminal.Settlement.ReleaseDone) {
 		terminal.Reservation.Status = string(financeStateSettled)
 	}
 	// Money and terminal snapshot already committed together. Statistics/ES retain

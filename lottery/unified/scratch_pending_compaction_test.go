@@ -77,7 +77,8 @@ func TestNewUnconfirmedBookReceiptHasNoPrivateFinancialSnapshotCopies(t *testing
 			t.Fatal("old reader cannot decode identity reference")
 		}
 		stored, ok := f.svc.loadRoundLocked(old.RoundID)
-		if !ok || stored.Scratch == nil || len(stored.Scratch.Mask) != 20 {
+		// Purchase leaves outcome pending; 20-cell face is filled only at reveal.
+		if !ok || stored.Scratch == nil || stored.Scratch.Serial == "" || !stored.Scratch.OutcomePending {
 			t.Fatal("original financial state unavailable")
 		}
 	}

@@ -333,6 +333,7 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 			d.roundLock.Unlock()
 			return scratchReply(nil, err)
 		}
+		// Persist face before pool adjust so a crash cannot re-roll the mask.
 		if err := d.saveRoundLocked(round); err != nil {
 			d.roundLock.Unlock()
 			return scratchReply(nil, err)
@@ -343,6 +344,11 @@ func (d *LotteryService) revealScratch(ctx context.Context, input scratchInput) 
 		d.roundLock.Unlock()
 		return scratchReply(nil, fmt.Errorf("scratch outcome not ready"))
 	}
+	if err := d.syncScratchRevealReservationLocked(round, input); err != nil {
+		d.roundLock.Unlock()
+		return scratchReply(nil, err)
+	}
+	ticket = round.Scratch
 	request := &services.SettlementRequest{SettlementId: ticket.ClaimID, RoundId: id, GameId: round.GameID, Agent: round.Agent, Level: round.Level, ReservationId: round.Reservation.ReservationID, BetDigest: ticket.Digest, OutcomeHash: ticket.OutcomeHash, Mode: financeModeNormal, Items: []*services.SettlementItem{{UserId: ticket.UserID, CurrencyType: ticket.Currency, BetAmount: decimalFromCent(ticket.Face).StringFixed(2), Payout: decimalFromCent(ticket.Win).StringFixed(2), Profit: decimalFromCent(ticket.Win - ticket.Face).StringFixed(2), Pump: "0.00", Record: ticket.Record}}}
 	d.roundLock.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -401,7 +407,8 @@ func (d *LotteryService) scratchRevealResultLocked(input scratchInput, round *fi
 }
 
 // applyScratchRevealOutcomeLocked selects one reveal candidate via pool control and
-// locks mask/win/reservation. Caller must hold roundLock. Insufficient pool forces lose.
+// locks mask/win on the round. Caller must hold roundLock, then saveRound before
+// syncScratchRevealReservationLocked (face-first; reservation is idempotent).
 func (d *LotteryService) applyScratchRevealOutcomeLocked(ctx context.Context, round *financeRound, input scratchInput) error {
 	ticket := round.Scratch
 	if ticket == nil || !ticket.OutcomePending {
@@ -458,32 +465,13 @@ func (d *LotteryService) applyScratchRevealOutcomeLocked(ctx context.Context, ro
 	if err != nil {
 		return err
 	}
-	exchange, ok := config.CfgIns.GetExchange(ticket.Currency)
-	if !ok || !exchange.IsPositive() {
-		return fmt.Errorf("currency exchange missing")
-	}
-	payoutCNY := decimalFromCent(win).Mul(exchange).Truncate(4)
-	if win > 0 {
-		if err := d.reserveScratchRevealPayoutLocked(round, payoutCNY); err != nil {
-			// Race: decision said affordable but reservation failed → treat as未中.
-			lose, loseOK := scratchForceLosePlan(byID, input.Candidates, plans)
-			if !loseOK {
-				return err
-			}
-			plan = lose.plan
-			decisionID = lose.decisionID
-			count, win, tier, err = scratchPrize(plan.Mask, ticket.Face)
-			if err != nil {
-				return err
-			}
-			payoutCNY = decimal.Zero
-			zap.L().Warn("scratch reveal reservation failed; forcing PLAYER_LOSE",
-				zap.String("roundId", round.RoundID),
-				zap.String("serial", ticket.Serial),
-				zap.Error(err),
-			)
-		}
-	}
+	applyScratchFace(ticket, plan, count, win, tier, decisionID)
+	// Keep TotalPayoutCNY at the last ledger-synced value until sync succeeds.
+	round.Reservation.OutcomeHash = ticket.OutcomeHash
+	return nil
+}
+
+func applyScratchFace(ticket *scratchTicket, plan scratchPlan, count int, win int64, tier, decisionID string) {
 	ticket.Mask = append([]int(nil), plan.Mask...)
 	ticket.Count = count
 	ticket.Win = win
@@ -497,9 +485,101 @@ func (d *LotteryService) applyScratchRevealOutcomeLocked(ctx context.Context, ro
 	rawRecord, _ := json.Marshal(record)
 	ticket.Record = string(rawRecord)
 	ticket.Mirrored = false
+}
+
+// syncScratchRevealReservationLocked adjusts the ledger to the saved face payout.
+// On insufficient pool for a win face, rewrite to PLAYER_LOSE and persist again.
+// Unclear adjust receipts must not zero TotalPayoutCNY or leave an orphan ACTIVE ledger.
+func (d *LotteryService) syncScratchRevealReservationLocked(round *financeRound, input scratchInput) error {
+	ticket := round.Scratch
+	if ticket == nil || round.Reservation == nil || ticket.OutcomePending {
+		return fmt.Errorf("scratch outcome not ready")
+	}
+	exchange, ok := config.CfgIns.GetExchange(ticket.Currency)
+	if !ok || !exchange.IsPositive() {
+		return fmt.Errorf("currency exchange missing")
+	}
+	payoutCNY := decimalFromCent(ticket.Win).Mul(exchange).Truncate(4)
+	reserveErr := d.reserveScratchRevealPayoutLocked(round, payoutCNY)
+	if reserveErr == nil {
+		round.Reservation.TotalPayoutCNY = payoutCNY.String()
+		round.Reservation.OutcomeHash = ticket.OutcomeHash
+		return d.saveRoundLocked(round)
+	}
+	// Receipt unclear: query ledger. ACTIVE with target amount → treat as success.
+	if !scratchPoolInsufficient(reserveErr) {
+		if adopted, adoptErr := d.adoptScratchReservationFromLedgerLocked(round, payoutCNY); adoptErr != nil {
+			return adoptErr
+		} else if adopted {
+			return d.saveRoundLocked(round)
+		}
+		// Do not rewrite the face or zero TotalPayoutCNY on an unclear failure.
+		return reserveErr
+	}
+	if ticket.Win <= 0 {
+		return reserveErr
+	}
+	lose, loseOK := scratchForceLoseFromInput(input, ticket.Serial)
+	if !loseOK {
+		return reserveErr
+	}
+	count, win, tier, prizeErr := scratchPrize(lose.plan.Mask, ticket.Face)
+	if prizeErr != nil {
+		return prizeErr
+	}
+	applyScratchFace(ticket, lose.plan, count, win, tier, lose.decisionID)
 	round.Reservation.OutcomeHash = ticket.OutcomeHash
-	round.Reservation.TotalPayoutCNY = payoutCNY.String()
-	return nil
+	zap.L().Warn("scratch reveal reservation failed; forcing PLAYER_LOSE",
+		zap.String("roundId", round.RoundID),
+		zap.String("serial", ticket.Serial),
+		zap.Error(reserveErr),
+	)
+	// Release/adjust to zero before persisting zero payout — never orphan ACTIVE>0.
+	if syncErr := d.reserveScratchRevealPayoutLocked(round, decimal.Zero); syncErr != nil {
+		if !scratchPoolInsufficient(syncErr) {
+			if adopted, adoptErr := d.adoptScratchReservationFromLedgerLocked(round, decimal.Zero); adoptErr != nil {
+				return adoptErr
+			} else if adopted {
+				return d.saveRoundLocked(round)
+			}
+		}
+		return syncErr
+	}
+	round.Reservation.TotalPayoutCNY = decimal.Zero.String()
+	return d.saveRoundLocked(round)
+}
+
+func scratchPoolInsufficient(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "SCRATCH_POOL_INSUFFICIENT")
+}
+
+// adoptScratchReservationFromLedgerLocked aligns local TotalPayoutCNY to an ACTIVE ledger
+// when the adjust receipt was lost. Returns true when local state was reconciled.
+func (d *LotteryService) adoptScratchReservationFromLedgerLocked(round *financeRound, want decimal.Decimal) (bool, error) {
+	if round == nil || round.Reservation == nil {
+		return false, fmt.Errorf("scratch reservation missing")
+	}
+	raw, err := d.rds.GetReservationLedgerRaw(round.Reservation.ReservationID)
+	if err != nil {
+		return false, err
+	}
+	if dao.ParseReservationLedgerStatus(raw) != dao.ReservationLedgerActive {
+		return false, nil
+	}
+	ledgerAmount := dao.ParseReservationLedgerAmount(raw)
+	if !ledgerAmount.Equal(want) && want.IsPositive() && ledgerAmount.IsPositive() {
+		// Ledger already holds a positive prize: keep it and align the local amount.
+		// Caller must not rewrite the ticket face to lose while ACTIVE>0 remains.
+		round.Reservation.TotalPayoutCNY = ledgerAmount.String()
+		round.Reservation.OutcomeHash = round.Scratch.OutcomeHash
+		return true, nil
+	}
+	if ledgerAmount.Equal(want) {
+		round.Reservation.TotalPayoutCNY = want.String()
+		round.Reservation.OutcomeHash = round.Scratch.OutcomeHash
+		return true, nil
+	}
+	return false, nil
 }
 
 func scratchForceLosePlan(byID map[string]scratchCandidate, candidates []scratchCandidate, plans map[string]scratchPlan) (struct {
@@ -531,6 +611,21 @@ func scratchForceLosePlan(byID map[string]scratchCandidate, candidates []scratch
 	}{}, false
 }
 
+func scratchForceLoseFromInput(input scratchInput, serial string) (struct {
+	plan       scratchPlan
+	decisionID string
+}, bool) {
+	byID := map[string]scratchCandidate{}
+	plans := map[string]scratchPlan{}
+	for _, candidate := range input.Candidates {
+		byID[candidate.ID] = candidate
+		if len(candidate.Tickets) == 1 && candidate.Tickets[0].Serial == serial {
+			plans[candidate.ID] = candidate.Tickets[0]
+		}
+	}
+	return scratchForceLosePlan(byID, input.Candidates, plans)
+}
+
 func (d *LotteryService) reserveScratchRevealPayoutLocked(round *financeRound, payoutCNY decimal.Decimal) error {
 	if round.Reservation == nil {
 		return fmt.Errorf("scratch reservation missing")
@@ -539,12 +634,29 @@ func (d *LotteryService) reserveScratchRevealPayoutLocked(round *financeRound, p
 	if err != nil {
 		return err
 	}
+	// Before a zero-delta return, confirm ledger == local; orphan ACTIVE realigns oldAmount.
 	if payoutCNY.Equal(oldAmount) {
-		return nil
+		ledgerAmount, ledgerErr := d.scratchLedgerActiveAmountLocked(round)
+		if ledgerErr != nil {
+			return ledgerErr
+		}
+		if ledgerAmount == nil || ledgerAmount.Equal(payoutCNY) {
+			return nil
+		}
+		round.Reservation.TotalPayoutCNY = ledgerAmount.String()
+		oldAmount = *ledgerAmount
+		if payoutCNY.Equal(oldAmount) {
+			return nil
+		}
+	}
+	itemBase := decimal.Zero
+	if item := config.CfgIns.GetPoolItem(int64(round.Agent), round.Symbol, round.Level); item != nil {
+		itemBase = item.Base
 	}
 	if d.testSkipPoolSideEffects {
+		basePool := decimal.NewFromInt(1_000_000_000).Add(itemBase)
 		ok, adjustErr := d.rds.AdjustAgentReservedWithLedger(
-			int64(round.Agent), round.PoolSymbol, decimal.NewFromInt(1_000_000_000),
+			int64(round.Agent), round.PoolSymbol, basePool,
 			oldAmount, payoutCNY, round.Reservation.ReservationID, round.RoundID,
 		)
 		if adjustErr != nil {
@@ -557,7 +669,7 @@ func (d *LotteryService) reserveScratchRevealPayoutLocked(round *financeRound, p
 	}
 	ok, adjustErr := dao.CacheIns().AdjustPoolReservationWithLedger(
 		int64(round.Agent), round.PoolSymbol, oldAmount, payoutCNY,
-		round.Reservation.ReservationID, round.RoundID,
+		round.Reservation.ReservationID, round.RoundID, itemBase,
 	)
 	if adjustErr != nil {
 		return adjustErr
@@ -566,6 +678,22 @@ func (d *LotteryService) reserveScratchRevealPayoutLocked(round *financeRound, p
 		return fmt.Errorf("SCRATCH_POOL_INSUFFICIENT")
 	}
 	return nil
+}
+
+// scratchLedgerActiveAmountLocked returns the ACTIVE ledger amount, or nil when absent/released.
+func (d *LotteryService) scratchLedgerActiveAmountLocked(round *financeRound) (*decimal.Decimal, error) {
+	if round == nil || round.Reservation == nil || d.rds == nil {
+		return nil, nil
+	}
+	raw, err := d.rds.GetReservationLedgerRaw(round.Reservation.ReservationID)
+	if err != nil {
+		return nil, err
+	}
+	if raw == "" || dao.ParseReservationLedgerStatus(raw) != dao.ReservationLedgerActive {
+		return nil, nil
+	}
+	amount := dao.ParseReservationLedgerAmount(raw)
+	return &amount, nil
 }
 func (d *LotteryService) ScratchAction(ctx context.Context, req *services.ScratchActionRequest) (response *services.ScratchActionResponse, transportErr error) {
 	defer func() {

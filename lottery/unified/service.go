@@ -159,6 +159,7 @@ const (
 	reservationReleaseReasonSettle   = "SETTLE"
 	reservationReleaseReasonExpire   = "EXPIRE"
 	reservationReleaseReasonAdjust   = "ADJUST"
+	reservationReleaseReasonReplace  = "REPLACE"
 )
 
 // financeSettlement 固化最终结算结果，保证 settlementId 重试不会重复入账。
@@ -257,6 +258,10 @@ type LotteryService struct {
 	testScratchPoolDecision     func(context.Context, *services.GetPoolControlDecisionRequest) (*services.GetPoolControlDecisionResponse, error)
 	testResolveRuntime          func(uint32, uint32, uint32) (*roundRuntime, services.ErrorCode)
 	testCanAffordRoundNetPayout func(agentID, userID uint32, runtime *roundRuntime, totalBetCNY, totalPayoutCNY decimal.Decimal) bool
+	// testFailNextSaveRound 仅测试使用：下一次 saveRoundLocked 强制失败一次。
+	testFailNextSaveRound bool
+	// testFailNextReleaseWithLedger 仅测试使用：下一次释放 ledger 强制失败一次。
+	testFailNextReleaseWithLedger bool
 	// testPoolControlAuditSink 仅测试使用：拦截池控决策审计，避免真实 ES。
 	testPoolControlAuditSink func(*dao.PoolControlDecisionLog)
 	// testPoolControlMode 仅测试使用：覆盖按代理池控模式（enforce|shadow）。
@@ -915,6 +920,10 @@ func (d *LotteryService) loadRoundLocked(roundID string) (*financeRound, bool) {
 // 返回 error 时调用方必须视持久化为失败（CancelBet 不得在失败后仍返回成功）。
 // 已过一小时的终态直接删除，重试写入不能刷新原保留期限。
 func (d *LotteryService) saveRoundLocked(round *financeRound) error {
+	if d.testFailNextSaveRound {
+		d.testFailNextSaveRound = false
+		return errors.New("injected saveRound failure")
+	}
 	if round.Bets == nil {
 		round.Bets = make(map[string]*financeBetSnapshot)
 	}
@@ -951,6 +960,8 @@ func (d *LotteryService) saveRoundLocked(round *financeRound) error {
 }
 
 // expireRoundIfNeededLocked 释放已到期预留，使其不再占用可用奖池。
+// 若牌局已 SETTLED/VOIDED（零派奖结算留下的旧预留），只释放账本占用，
+// 不把终态改回 EXPIRED，也不触碰结算凭证。
 func (d *LotteryService) expireRoundIfNeededLocked(round *financeRound) bool {
 	if round != nil && round.Scratch != nil && round.State == string(financeStateReserved) {
 		return false
@@ -969,9 +980,13 @@ func (d *LotteryService) expireRoundIfNeededLocked(round *financeRound) bool {
 		zap.L().Error("解析过期预留金额失败", zap.String("roundId", round.RoundID), zap.Error(err))
 		return false
 	}
+	keepTerminal := round.State == string(financeStateSettled) || round.State == string(financeStateVoided)
 	if d.testSkipPoolSideEffects {
 		round.Reservation.Status = string(financeStateExpired)
-		round.State = string(financeStateExpired)
+		round.Reservation.ReleaseReason = reservationReleaseReasonExpire
+		if !keepTerminal {
+			round.State = string(financeStateExpired)
+		}
 		_ = d.saveRoundLocked(round)
 		return true
 	}
@@ -1009,7 +1024,9 @@ func (d *LotteryService) expireRoundIfNeededLocked(round *financeRound) bool {
 	round.Reservation.ReleaseID = releaseID
 	round.Reservation.ReleaseReason = reservationReleaseReasonExpire
 	round.Reservation.ReleasePending = false
-	round.State = string(financeStateExpired)
+	if !keepTerminal {
+		round.State = string(financeStateExpired)
+	}
 	if err := d.saveRoundLocked(round); err != nil {
 		round.Reservation.ReleasePending = true
 		d.enqueueFinanceReconcile(round.RoundID)
@@ -1039,7 +1056,7 @@ func (d *LotteryService) enqueueFinanceReconcile(roundID string) {
 	}
 }
 
-// drainFinanceReconcile 重试落盘失败的 round 快照。
+// drainFinanceReconcile 重试账本补偿意图与落盘失败的 round 快照。
 func (d *LotteryService) drainFinanceReconcile() {
 	if d.rds == nil {
 		return
@@ -1051,6 +1068,25 @@ func (d *LotteryService) drainFinanceReconcile() {
 	d.roundLock.Lock()
 	defer d.roundLock.Unlock()
 	for _, roundID := range ids {
+		intent, intentErr := d.rds.GetFinanceReconcileIntent(roundID)
+		if intentErr != nil {
+			zap.L().Error("load finance reconcile intent failed",
+				zap.String("roundId", roundID), zap.Error(intentErr))
+			d.enqueueFinanceReconcile(roundID)
+			continue
+		}
+		if intent != nil {
+			if !d.applyFinanceReconcileIntentLocked(intent) {
+				d.enqueueFinanceReconcile(roundID)
+				continue
+			}
+			if clearErr := d.rds.ClearFinanceReconcileIntent(roundID); clearErr != nil {
+				zap.L().Error("clear finance reconcile intent failed",
+					zap.String("roundId", roundID), zap.Error(clearErr))
+				d.enqueueFinanceReconcile(roundID)
+				continue
+			}
+		}
 		round, ok := d.rounds[roundID]
 		if !ok {
 			continue
@@ -1064,6 +1100,84 @@ func (d *LotteryService) drainFinanceReconcile() {
 			_ = d.saveRoundLocked(round)
 		}
 	}
+}
+
+// applyFinanceReconcileIntentLocked 执行持久化的 restore/release 动作；全部成功才返回 true。
+// 动作以内存 round 为准：只释放非当前预留的孤儿，只恢复 round 仍指向的旧预留。
+func (d *LotteryService) applyFinanceReconcileIntentLocked(intent *dao.FinanceReconcileIntent) bool {
+	if intent == nil || d.testSkipPoolSideEffects {
+		return true
+	}
+	round := d.rounds[intent.RoundID]
+	currentID := ""
+	if round != nil && round.Reservation != nil &&
+		round.Reservation.Status == string(financeStateReserved) {
+		currentID = round.Reservation.ReservationID
+	}
+	for _, action := range intent.Actions {
+		amount, err := decimal.NewFromString(action.Amount)
+		if err != nil {
+			zap.L().Error("finance reconcile action amount invalid",
+				zap.String("roundId", intent.RoundID),
+				zap.String("type", action.Type),
+				zap.String("amount", action.Amount),
+				zap.Error(err),
+			)
+			return false
+		}
+		switch action.Type {
+		case dao.FinanceReconcileReleaseOrphan:
+			if action.ReservationID == "" || action.ReservationID == currentID {
+				continue
+			}
+			if d.testFailNextReleaseWithLedger {
+				d.testFailNextReleaseWithLedger = false
+				return false
+			}
+			released := dao.CacheIns().ReleasePoolReservationWithLedger(
+				intent.Agent,
+				intent.PoolSymbol,
+				amount,
+				action.ReservationID,
+				intent.RoundID,
+				action.ReleaseID,
+				action.Reason,
+				true,
+			)
+			if !released.Ok {
+				zap.L().Error("finance reconcile releaseOrphan failed",
+					zap.String("roundId", intent.RoundID),
+					zap.String("reservationId", action.ReservationID),
+				)
+				return false
+			}
+		case dao.FinanceReconcileRestoreReservation:
+			if action.ReservationID == "" || action.ReservationID != currentID {
+				continue
+			}
+			restored := dao.CacheIns().RestorePoolReservationWithLedger(
+				intent.Agent,
+				intent.PoolSymbol,
+				amount,
+				action.ReservationID,
+				intent.RoundID,
+			)
+			if !restored.Ok {
+				zap.L().Error("finance reconcile restoreReservation failed",
+					zap.String("roundId", intent.RoundID),
+					zap.String("reservationId", action.ReservationID),
+				)
+				return false
+			}
+		default:
+			zap.L().Error("finance reconcile unknown action",
+				zap.String("roundId", intent.RoundID),
+				zap.String("type", action.Type),
+			)
+			return false
+		}
+	}
+	return true
 }
 
 // roundTerminalAt 终态参考时间。
@@ -1087,8 +1201,13 @@ func roundTerminalAt(round *financeRound) int64 {
 
 // isRoundExpired applies the one-hour limit to every terminal snapshot,
 // including pending report projection. Active financial states are unchanged.
+// SETTLED/VOIDED rounds that still hold a RESERVED pool reservation stay until
+// expire releases the ledger, so retention cannot orphan ACTIVE occupancy.
 func (d *LotteryService) isRoundExpired(round *financeRound, now int64) bool {
 	if round == nil || now <= 0 {
+		return false
+	}
+	if round.Reservation != nil && round.Reservation.Status == string(financeStateReserved) {
 		return false
 	}
 	switch round.State {
@@ -1602,6 +1721,14 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 		return resp, nil
 	}
 	d.expireRoundIfNeededLocked(round)
+	if round.State == string(financeStateSettled) || round.State == string(financeStateVoided) {
+		// 晚到/重复 PrePay 不得把已结清局改回 RESERVED；先于摘要校验返回冲突。
+		resp.Code = services.ErrorCode_PARAMS_INVALID
+		resp.Reason = "ROUND_CONFLICT"
+		resp.State = d.roundStateCode(round)
+		resp.BetDigest = d.roundBetDigest(round)
+		return resp, nil
+	}
 	if gateOK, reason := d.ensureNoPendingCancelClaimsLocked(round, runtime); !gateOK {
 		resp.Code = services.ErrorCode_PARAMS_INVALID
 		resp.Reason = reason
@@ -1623,13 +1750,29 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 		resp.Reason = "BET_MISMATCH"
 		return resp, nil
 	}
-	if round.State == string(financeStateSettled) || round.State == string(financeStateVoided) {
+	reservationMode := strings.TrimSpace(req.ReservationMode)
+	// 缺 outcomeHash 绝不可进入 REPLACE/释放；先于任何释放决策校验。
+	if req.OutcomeHash == "" {
 		resp.Code = services.ErrorCode_PARAMS_INVALID
-		resp.Reason = "ROUND_CONFLICT"
+		resp.Reason = "INVALID_REQUEST"
 		return resp, nil
 	}
-	reservationMode := strings.TrimSpace(req.ReservationMode)
+	// 显式 REPLACE：先完整校验 Items/金额，全部通过后再释放旧预留。
+	replaceAfterValidate := false
 	if round.Reservation != nil && round.Reservation.Status == string(financeStateReserved) {
+		// 同一 requestId 重试：回执丢失时直接返回已建预留（先查再决策）。
+		if round.Reservation.RequestID != "" && round.Reservation.RequestID == req.RequestId {
+			resp.Success = true
+			resp.State = round.State
+			resp.ReservationId = round.Reservation.ReservationID
+			resp.TotalPayoutCny = round.Reservation.TotalPayoutCNY
+			resp.ExpiresAt = round.Reservation.ExpiresAt
+			resp.OutcomeHash = round.Reservation.OutcomeHash
+			resp.BetDigest = round.Reservation.BetDigest
+			resp.ReservationMode = round.Reservation.Mode
+			resp.Reason = ""
+			return resp, nil
+		}
 		// 精确预留：betDigest + outcomeHash 一致时幂等返回。
 		if round.Reservation.OutcomeHash == req.OutcomeHash && round.Reservation.BetDigest == digest {
 			resp.Success = true
@@ -1643,16 +1786,24 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 			return resp, nil
 		}
 		// 责任上限预留：允许换牌后用新 outcomeHash / 新上限重试，或在上限内建立精确预留。
-		if round.Reservation.Mode != reservationModeLiabilityCap {
-			resp.Code = services.ErrorCode_PARAMS_INVALID
-			resp.Reason = "ROUND_CONFLICT"
-			return resp, nil
+		if round.Reservation.Mode == reservationModeLiabilityCap {
+			// fall through to liability-cap adjust path below
+		} else {
+			// 不同 outcomeHash：仅显式 ReplaceReservationId 匹配当前预留才释放重建；
+			// 迟到的旧赢牌 PrePay 不得覆盖已生效预留。
+			replaceID := strings.TrimSpace(req.ReplaceReservationId)
+			if replaceID == "" || replaceID != round.Reservation.ReservationID {
+				resp.Code = services.ErrorCode_PARAMS_INVALID
+				resp.Reason = "ROUND_CONFLICT"
+				resp.ReservationId = round.Reservation.ReservationID
+				resp.OutcomeHash = round.Reservation.OutcomeHash
+				resp.ExpiresAt = round.Reservation.ExpiresAt
+				resp.TotalPayoutCny = round.Reservation.TotalPayoutCNY
+				resp.ReservationMode = round.Reservation.Mode
+				return resp, nil
+			}
+			replaceAfterValidate = true
 		}
-	}
-	if req.OutcomeHash == "" {
-		resp.Code = services.ErrorCode_PARAMS_INVALID
-		resp.Reason = "INVALID_REQUEST"
-		return resp, nil
 	}
 
 	// 预赔必须覆盖本局全部真人账户，遗漏或重复账户都会改变真实赔付总额。
@@ -1707,12 +1858,25 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 	resp.TotalPayoutCny = decimalString(totalPayoutCNY)
 
 	// 够赔按整局净赔付判断：仅当 本局赔付-本局总下注 > 0 时走 Lottery 可赔付公式。
+	// REPLACE 由原子换预留脚本按净差额校验额度，此处跳过以免旧占用导致误拒。
 	totalBet := d.totalBetCNY(round)
 	statsUserID := req.Items[0].UserId
-	if !dao.AssumePoolSufficient && !d.canAffordRoundNetPayout(req.Agent, statsUserID, runtime, totalBet, totalPayoutCNY) {
+	if !replaceAfterValidate && !dao.AssumePoolSufficient &&
+		!d.canAffordRoundNetPayout(req.Agent, statsUserID, runtime, totalBet, totalPayoutCNY) {
 		resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
 		resp.Reason = "INSUFFICIENT_POOL"
 		return resp, nil
+	}
+
+	// 显式 REPLACE：保留旧预留引用，稍后与新预留原子互换；失败则旧账仍 ACTIVE。
+	var replaceOld *financeReservation
+	if replaceAfterValidate {
+		if round.Reservation == nil || round.Reservation.Status != string(financeStateReserved) {
+			resp.Code = services.ErrorCode_PARAMS_INVALID
+			resp.Reason = "ROUND_CONFLICT"
+			return resp, nil
+		}
+		replaceOld = round.Reservation
 	}
 
 	// 已有责任上限预留时，按差额调整奖池占用，而不是直接冲突拒绝。
@@ -1726,29 +1890,37 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 			return resp, nil
 		}
 		if !totalPayoutCNY.Equal(oldAmount) {
-			adjusted, adjustErr := dao.CacheIns().AdjustPoolReservationWithLedger(
-				int64(req.Agent),
-				runtime.PoolSymbol,
-				oldAmount,
-				totalPayoutCNY,
-				round.Reservation.ReservationID,
-				req.RoundId,
-			)
-			if adjustErr != nil {
-				resp.Code = services.ErrorCode_SYSTEM_ERROR
-				resp.Reason = "RESERVATION_PERSIST_FAILED"
-				return resp, nil
-			}
-			if !adjusted {
-				resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
-				resp.Reason = "INSUFFICIENT_POOL"
-				return resp, nil
+			if !d.testSkipPoolSideEffects {
+				itemBase := decimal.Zero
+				if item := config.CfgIns.GetPoolItem(int64(req.Agent), runtime.Symbol, runtime.Level); item != nil {
+					itemBase = item.Base
+				}
+				adjusted, adjustErr := dao.CacheIns().AdjustPoolReservationWithLedger(
+					int64(req.Agent),
+					runtime.PoolSymbol,
+					oldAmount,
+					totalPayoutCNY,
+					round.Reservation.ReservationID,
+					req.RoundId,
+					itemBase,
+				)
+				if adjustErr != nil {
+					resp.Code = services.ErrorCode_SYSTEM_ERROR
+					resp.Reason = "RESERVATION_PERSIST_FAILED"
+					return resp, nil
+				}
+				if !adjusted {
+					resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
+					resp.Reason = "INSUFFICIENT_POOL"
+					return resp, nil
+				}
 			}
 		}
 		timeoutSeconds := req.TimeoutSeconds
 		if timeoutSeconds == 0 {
 			timeoutSeconds = defaultReservationTimeoutSeconds
 		}
+		prevCap := *round.Reservation
 		round.Reservation.RequestID = req.RequestId
 		round.Reservation.BetDigest = digest
 		round.Reservation.OutcomeHash = req.OutcomeHash
@@ -1762,7 +1934,47 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 			round.Reservation.Mode = ""
 			round.State = string(financeStateReserved)
 		}
-		d.saveRoundLocked(round)
+		if err := d.saveRoundLocked(round); err != nil {
+			// 快照失败：内存回滚；额度若已调整则尽力调回。
+			*round.Reservation = prevCap
+			round.State = string(financeStateReserved)
+			if !d.testSkipPoolSideEffects && !totalPayoutCNY.Equal(oldAmount) {
+				itemBase := decimal.Zero
+				if item := config.CfgIns.GetPoolItem(int64(req.Agent), runtime.Symbol, runtime.Level); item != nil {
+					itemBase = item.Base
+				}
+				if _, adjErr := dao.CacheIns().AdjustPoolReservationWithLedger(
+					int64(req.Agent),
+					runtime.PoolSymbol,
+					totalPayoutCNY,
+					oldAmount,
+					prevCap.ReservationID,
+					req.RoundId,
+					itemBase,
+				); adjErr != nil {
+					zap.L().Error("CAP adjust persist failed; reverse adjust also failed",
+						zap.String("roundId", req.RoundId),
+						zap.String("reservationId", prevCap.ReservationID),
+						zap.Error(adjErr),
+					)
+				}
+			}
+			d.enqueueFinanceReconcile(req.RoundId)
+			zap.L().Error("CAP PrePay persist failed",
+				zap.String("roundId", req.RoundId),
+				zap.Error(err),
+			)
+			resp.Code = services.ErrorCode_SYSTEM_ERROR
+			resp.Reason = "RESERVATION_PERSIST_FAILED"
+			resp.Success = false
+			resp.State = round.State
+			resp.ReservationId = prevCap.ReservationID
+			resp.ExpiresAt = prevCap.ExpiresAt
+			resp.OutcomeHash = prevCap.OutcomeHash
+			resp.TotalPayoutCny = prevCap.TotalPayoutCNY
+			resp.ReservationMode = prevCap.Mode
+			return resp, nil
+		}
 
 		resp.Success = true
 		resp.State = round.State
@@ -1778,28 +1990,80 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 		timeoutSeconds = defaultReservationTimeoutSeconds
 	}
 	reservationID := fmt.Sprintf("%s-%d", req.RoundId, time.Now().UnixNano())
-	// Redis Lua：检查基础奖池并建立预留 + reservationId ledger。
-	reserved, reserveErr := dao.CacheIns().TryReservePoolWithLedger(
-		int64(req.Agent),
-		runtime.PoolSymbol,
-		totalPayoutCNY,
-		reservationID,
-		req.RoundId,
-	)
-	if reserveErr != nil {
-		resp.Code = services.ErrorCode_SYSTEM_ERROR
-		resp.Reason = "RESERVATION_PERSIST_FAILED"
-		return resp, nil
-	}
-	if reserved.RejectedReleased {
-		resp.Code = services.ErrorCode_PARAMS_INVALID
-		resp.Reason = "ROUND_CONFLICT"
-		return resp, nil
-	}
-	if !reserved.Ok {
-		resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
-		resp.Reason = "INSUFFICIENT_POOL"
-		return resp, nil
+	if !d.testSkipPoolSideEffects {
+		itemBase := decimal.Zero
+		if item := config.CfgIns.GetPoolItem(int64(req.Agent), runtime.Symbol, runtime.Level); item != nil {
+			itemBase = item.Base
+		}
+		if replaceOld != nil {
+			oldAmount, parseErr := decimal.NewFromString(replaceOld.TotalPayoutCNY)
+			if parseErr != nil {
+				resp.Code = services.ErrorCode_SYSTEM_ERROR
+				resp.Reason = "RESERVATION_PERSIST_FAILED"
+				return resp, nil
+			}
+			// 原子：释放旧 id + 预留下新 id；任一步失败整体回滚，旧账仍 ACTIVE。
+			replaced, replaceErr := dao.CacheIns().ReplaceReservePoolWithLedger(
+				int64(req.Agent),
+				runtime.PoolSymbol,
+				oldAmount,
+				totalPayoutCNY,
+				replaceOld.ReservationID,
+				reservationID,
+				req.RoundId,
+				itemBase,
+			)
+			if replaceErr != nil {
+				resp.Code = services.ErrorCode_SYSTEM_ERROR
+				resp.Reason = "RESERVATION_PERSIST_FAILED"
+				return resp, nil
+			}
+			if replaced.OldNotActive || replaced.NewConflict {
+				resp.Code = services.ErrorCode_PARAMS_INVALID
+				resp.Reason = "ROUND_CONFLICT"
+				resp.ReservationId = replaceOld.ReservationID
+				resp.OutcomeHash = replaceOld.OutcomeHash
+				resp.ExpiresAt = replaceOld.ExpiresAt
+				resp.TotalPayoutCny = replaceOld.TotalPayoutCNY
+				resp.ReservationMode = replaceOld.Mode
+				return resp, nil
+			}
+			if !replaced.Ok {
+				resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
+				resp.Reason = "INSUFFICIENT_POOL"
+				resp.ReservationId = replaceOld.ReservationID
+				resp.OutcomeHash = replaceOld.OutcomeHash
+				resp.ExpiresAt = replaceOld.ExpiresAt
+				resp.TotalPayoutCny = replaceOld.TotalPayoutCNY
+				resp.ReservationMode = replaceOld.Mode
+				return resp, nil
+			}
+		} else {
+			// Redis Lua：basePool=poolValue+Base，与 CanAffordAward 口径一致。
+			reserved, reserveErr := dao.CacheIns().TryReservePoolWithLedger(
+				int64(req.Agent),
+				runtime.PoolSymbol,
+				totalPayoutCNY,
+				reservationID,
+				req.RoundId,
+				itemBase,
+			)
+			if reserveErr != nil {
+				resp.Code = services.ErrorCode_SYSTEM_ERROR
+				resp.Reason = "RESERVATION_PERSIST_FAILED"
+				return resp, nil
+			}
+			if reserved.RejectedReleased {
+				resp.Code = services.ErrorCode_PARAMS_INVALID
+				resp.Reason = "ROUND_CONFLICT"
+				return resp, nil
+			}
+			if !reserved.Ok {
+				resp.Code = services.ErrorCode_NO_ENOUGH_POOL_MONEY
+				resp.Reason = "INSUFFICIENT_POOL"
+				return resp, nil
+			}
+		}
 	}
 
 	round.Reservation = &financeReservation{
@@ -1813,7 +2077,28 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 		Mode:           reservationMode,
 	}
 	round.State = string(financeStateReserved)
-	d.saveRoundLocked(round)
+	if err := d.saveRoundLocked(round); err != nil {
+		// Redis 账本可能已换成新 ACTIVE；快照失败绝不可向客户端报成功。
+		d.compensatePrePayPersistFailureLocked(runtime, round, replaceOld, reservationID, totalPayoutCNY, req.RoundId)
+		d.enqueueFinanceReconcile(req.RoundId)
+		zap.L().Error("PrePay persist failed after reserve/replace",
+			zap.String("roundId", req.RoundId),
+			zap.String("reservationId", reservationID),
+			zap.Error(err),
+		)
+		resp.Code = services.ErrorCode_SYSTEM_ERROR
+		resp.Reason = "RESERVATION_PERSIST_FAILED"
+		resp.Success = false
+		resp.State = round.State
+		if replaceOld != nil {
+			resp.ReservationId = replaceOld.ReservationID
+			resp.ExpiresAt = replaceOld.ExpiresAt
+			resp.OutcomeHash = replaceOld.OutcomeHash
+			resp.TotalPayoutCny = replaceOld.TotalPayoutCNY
+			resp.ReservationMode = replaceOld.Mode
+		}
+		return resp, nil
+	}
 
 	resp.Success = true
 	resp.State = round.State
@@ -1822,6 +2107,117 @@ func (d *LotteryService) PrePay(_ context.Context, req *services.PrePayRequest) 
 	resp.OutcomeHash = round.Reservation.OutcomeHash
 	resp.ReservationMode = round.Reservation.Mode
 	return resp, nil
+}
+
+// compensatePrePayPersistFailureLocked 在 Redis 预留/REPLACE 成功但快照落盘失败时尽力回滚。
+// 释放新 ACTIVE；REPLACE 时把旧 ledger 从 RELEASED 恢复 ACTIVE 并加回 Q；意图写入 Redis 供 drain 重试。
+func (d *LotteryService) compensatePrePayPersistFailureLocked(
+	runtime *roundRuntime,
+	round *financeRound,
+	replaceOld *financeReservation,
+	newReservationID string,
+	newAmount decimal.Decimal,
+	roundID string,
+) {
+	if replaceOld != nil {
+		round.Reservation = replaceOld
+		round.State = string(financeStateReserved)
+	} else {
+		round.Reservation = nil
+		round.State = string(financeStateBetting)
+	}
+	if d.testSkipPoolSideEffects || runtime == nil || newReservationID == "" {
+		return
+	}
+
+	releaseID := fmt.Sprintf("prepay-persist-fail:%s:%s", roundID, newReservationID)
+	intent := dao.FinanceReconcileIntent{
+		RoundID:    roundID,
+		Agent:      int64(round.Agent),
+		PoolSymbol: runtime.PoolSymbol,
+		Actions: []dao.FinanceReconcileAction{{
+			Type:          dao.FinanceReconcileReleaseOrphan,
+			ReservationID: newReservationID,
+			Amount:        newAmount.String(),
+			ReleaseID:     releaseID,
+			Reason:        "PERSIST_FAILED",
+		}},
+	}
+	if replaceOld != nil {
+		intent.Actions = append(intent.Actions, dao.FinanceReconcileAction{
+			Type:          dao.FinanceReconcileRestoreReservation,
+			ReservationID: replaceOld.ReservationID,
+			Amount:        replaceOld.TotalPayoutCNY,
+		})
+	}
+	if d.rds != nil {
+		if err := d.rds.SaveFinanceReconcileIntent(intent); err != nil {
+			zap.L().Error("PrePay persist compensate intent save failed",
+				zap.String("roundId", roundID),
+				zap.String("reservationId", newReservationID),
+				zap.Error(err),
+			)
+		}
+	}
+
+	releaseFailed := false
+	if d.testFailNextReleaseWithLedger {
+		d.testFailNextReleaseWithLedger = false
+		releaseFailed = true
+	} else {
+		released := dao.CacheIns().ReleasePoolReservationWithLedger(
+			int64(round.Agent),
+			runtime.PoolSymbol,
+			newAmount,
+			newReservationID,
+			roundID,
+			releaseID,
+			"PERSIST_FAILED",
+			true,
+		)
+		if !released.Ok {
+			releaseFailed = true
+			zap.L().Error("PrePay persist compensate release failed",
+				zap.String("roundId", roundID),
+				zap.String("reservationId", newReservationID),
+			)
+		}
+	}
+	restoreFailed := false
+	if replaceOld != nil && !releaseFailed {
+		oldAmount, parseErr := decimal.NewFromString(replaceOld.TotalPayoutCNY)
+		if parseErr != nil {
+			restoreFailed = true
+			zap.L().Error("PrePay persist compensate restore amount invalid",
+				zap.String("roundId", roundID),
+				zap.String("reservationId", replaceOld.ReservationID),
+				zap.String("amount", replaceOld.TotalPayoutCNY),
+				zap.Error(parseErr),
+			)
+		} else {
+			restored := dao.CacheIns().RestorePoolReservationWithLedger(
+				int64(round.Agent),
+				runtime.PoolSymbol,
+				oldAmount,
+				replaceOld.ReservationID,
+				roundID,
+			)
+			if !restored.Ok {
+				restoreFailed = true
+				zap.L().Error("PrePay persist compensate restore failed",
+					zap.String("roundId", roundID),
+					zap.String("reservationId", replaceOld.ReservationID),
+				)
+			}
+		}
+	}
+	// 账本已当场对齐时清掉意图，避免后续成功 REPLACE 后被 drain 误恢复旧账。
+	if d.rds != nil && !releaseFailed && !restoreFailed {
+		if err := d.rds.ClearFinanceReconcileIntent(roundID); err != nil {
+			zap.L().Error("PrePay persist compensate clear intent failed",
+				zap.String("roundId", roundID), zap.Error(err))
+		}
+	}
 }
 
 // RenewReservation 仅延长 RESERVED 预留的 expiresAt。
@@ -2083,25 +2479,43 @@ func (d *LotteryService) Settlement(_ context.Context, req *services.SettlementR
 		return resp, nil
 	}
 
+	// deferReservationExpire：零派奖结算跳过与旧 PrePay 的 ID/摘要匹配，
+	// 旧 RESERVED 预留按原到期时间由 expire 扫描释放，结算时不 REPLACE/不立即释放。
+	deferReservationExpire := false
+	zeroPayout := mode == financeModeNormal && isZeroPayoutSettlement(req)
 	if mode == financeModeNormal {
 		hasActiveReservation := round.Reservation != nil &&
 			round.Reservation.Status == string(financeStateReserved)
 		if hasActiveReservation {
-			if req.ReservationId == "" || req.ReservationId != round.Reservation.ReservationID || req.OutcomeHash == "" {
-				resp.Code = services.ErrorCode_PARAMS_INVALID
-				return resp, nil
-			}
-			// 责任上限预留允许最终结算 outcomeHash 与发牌前预留不同，
-			// 实际赔付不超过预留上限即可；精确预留仍要求 outcomeHash 完全一致。
-			if round.Reservation.Mode == reservationModeLiabilityCap {
-				// 校验放到汇总 payout 之后。
-			} else if req.OutcomeHash != round.Reservation.OutcomeHash {
+			matchedID := req.ReservationId != "" && req.ReservationId == round.Reservation.ReservationID
+			if matchedID && req.OutcomeHash != "" {
+				// 责任上限预留允许最终结算 outcomeHash 与发牌前预留不同，
+				// 实际赔付不超过预留上限即可；精确预留仍要求 outcomeHash 完全一致。
+				if round.Reservation.Mode == reservationModeLiabilityCap {
+					// 校验放到汇总 payout 之后。
+				} else if req.OutcomeHash != round.Reservation.OutcomeHash {
+					if zeroPayout {
+						deferReservationExpire = true
+					} else {
+						resp.Code = services.ErrorCode_PARAMS_INVALID
+						return resp, nil
+					}
+				}
+			} else if zeroPayout {
+				deferReservationExpire = true
+			} else {
 				resp.Code = services.ErrorCode_PARAMS_INVALID
 				return resp, nil
 			}
 		} else if round.State == string(financeStateBetting) {
 			// 无预留的 NORMAL：仅用于单人房控制/放行兜底。
 			// 正赔付必须在汇总后校验可用奖池，禁止无条件绕过 PrePay。
+			if req.OutcomeHash == "" {
+				resp.Code = services.ErrorCode_PARAMS_INVALID
+				return resp, nil
+			}
+		} else if zeroPayout && round.State == string(financeStateExpired) {
+			// 旧预留已到期释放：仍允许最终无需派奖的输局结清。
 			if req.OutcomeHash == "" {
 				resp.Code = services.ErrorCode_PARAMS_INVALID
 				return resp, nil
@@ -2352,9 +2766,11 @@ func (d *LotteryService) Settlement(_ context.Context, req *services.SettlementR
 		settlementClaim.PoolApplied = true
 	}
 
-	if code := d.releaseReservationForSettlementLocked(round, settlementClaim, req.SettlementId, mode); code != services.ErrorCode_OK {
-		resp.Code = code
-		return resp, nil
+	if !deferReservationExpire {
+		if code := d.releaseReservationForSettlementLocked(round, settlementClaim, req.SettlementId, mode); code != services.ErrorCode_OK {
+			resp.Code = code
+			return resp, nil
+		}
 	}
 
 	if mode == financeModeVoidRefund {
@@ -2364,7 +2780,8 @@ func (d *LotteryService) Settlement(_ context.Context, req *services.SettlementR
 		}
 		round.State = string(financeStateVoided)
 	} else {
-		if round.Reservation != nil {
+		if !deferReservationExpire && round.Reservation != nil &&
+			(round.Reservation.Status == string(financeStateReserved) || settlementClaim.ReleaseDone) {
 			round.Reservation.Status = string(financeStateSettled)
 		}
 		round.State = string(financeStateSettled)
@@ -3048,6 +3465,64 @@ func (d *LotteryService) isActiveLiabilityCap(round *financeRound) bool {
 		round.Reservation != nil &&
 		round.Reservation.Status == string(financeStateReserved) &&
 		round.Reservation.Mode == reservationModeLiabilityCap
+}
+
+// releaseReservationForReplaceLocked 仅释放旧预留（非原子）。
+// 精确 REPLACE 主路径已改用 ReplaceReservePoolWithLedger；保留供兼容/补偿调用。
+func (d *LotteryService) releaseReservationForReplaceLocked(round *financeRound) bool {
+	if round == nil || round.Reservation == nil ||
+		round.Reservation.Status != string(financeStateReserved) {
+		return true
+	}
+	amount, err := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
+	if err != nil {
+		zap.L().Error("换结果释放预留金额解析失败",
+			zap.String("roundId", round.RoundID),
+			zap.Error(err),
+		)
+		return false
+	}
+	releaseID := fmt.Sprintf("replace:%s:%s", round.RoundID, round.Reservation.ReservationID)
+	if d.testSkipPoolSideEffects {
+		round.Reservation = nil
+		round.State = string(financeStateBetting)
+		_ = d.saveRoundLocked(round)
+		return true
+	}
+	released := dao.CacheIns().ReleasePoolReservationWithLedger(
+		int64(round.Agent),
+		round.PoolSymbol,
+		amount,
+		round.Reservation.ReservationID,
+		round.RoundID,
+		releaseID,
+		reservationReleaseReasonReplace,
+		true,
+	)
+	if !released.Ok {
+		zap.L().Error("换结果释放旧预留失败",
+			zap.String("roundId", round.RoundID),
+			zap.String("reservationId", round.Reservation.ReservationID),
+			zap.String("amountCny", amount.String()),
+		)
+		return false
+	}
+	zap.L().Info("换结果已释放旧预留",
+		zap.String("roundId", round.RoundID),
+		zap.String("reservationId", round.Reservation.ReservationID),
+		zap.String("amountCny", amount.String()),
+		zap.String("releaseId", releaseID),
+	)
+	round.Reservation = nil
+	round.State = string(financeStateBetting)
+	if err := d.saveRoundLocked(round); err != nil {
+		zap.L().Error("换结果释放后落盘失败",
+			zap.String("roundId", round.RoundID),
+			zap.Error(err),
+		)
+		return false
+	}
+	return true
 }
 
 // releaseReservationForSettlementLocked 按 settlementId 幂等释放当前 RESERVED 预留。

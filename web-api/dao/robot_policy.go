@@ -42,8 +42,10 @@ type RobotPolicy struct {
 }
 
 func DefaultRobotPolicy() *RobotPolicy {
+	// First Redis init defaults to on so local stacks get bots without admin.
+	// Production should set mode via NewAdmin 「机器人开关」.
 	return &RobotPolicy{
-		Mode:  "off",
+		Mode:  "on",
 		Scope: "global",
 		NonHundred: RobotPolicyNonHundred{
 			Seating:           "one_human_n_bots",

@@ -32,9 +32,49 @@ func (d *LotteryService) settleBankerNetLocked(round *financeRound, runtime *rou
 		return resp
 	}
 	d.expireRoundIfNeededLocked(round)
-	reservation := round.Reservation
-	if d.rds == nil || round.State != string(financeStateReserved) || reservation == nil || reservation.Status != string(financeStateReserved) || reservation.ReservationID != req.ReservationId ||
-		reservation.BetDigest != req.BetDigest || reservation.OutcomeHash != req.OutcomeHash || req.BetDigest != d.roundBetDigest(round) || !validSettlementCarries(round, req) {
+	needsPool, fundingOK := bankerNetNeedsPositivePoolFunding(req)
+	if !fundingOK {
+		return resp
+	}
+	// Matching PrePay: reservationId + digest/outcomeHash as before.
+	// Zero-pool path: allow BETTING with no reservation, or ACTIVE reservation
+	// whose id/hash differs — settle and defer old ExpiresAt (no REPLACE/release).
+	reqReservationID := strings.TrimSpace(req.ReservationId)
+	activeReserved := round.Reservation != nil &&
+		round.Reservation.Status == string(financeStateReserved) &&
+		round.State == string(financeStateReserved)
+	hasActiveReservation := false
+	deferReservationExpire := false
+	reservationRef := ""
+	if activeReserved {
+		if reqReservationID != "" && reqReservationID == round.Reservation.ReservationID {
+			if round.Reservation.Mode != reservationModeLiabilityCap &&
+				req.OutcomeHash != round.Reservation.OutcomeHash {
+				if needsPool {
+					return resp
+				}
+				deferReservationExpire = true
+			} else {
+				hasActiveReservation = true
+				reservationRef = round.Reservation.ReservationID
+			}
+		} else if !needsPool {
+			deferReservationExpire = true
+		} else {
+			return resp
+		}
+	} else if round.State == string(financeStateBetting) &&
+		(round.Reservation == nil || round.Reservation.Status != string(financeStateReserved)) &&
+		reqReservationID == "" {
+		// 无预留路径。
+	} else if !needsPool && (round.State == string(financeStateExpired) ||
+		(round.Reservation != nil && round.Reservation.Status == string(financeStateExpired))) &&
+		reqReservationID == "" {
+		reservationRef = ""
+	} else {
+		return resp
+	}
+	if d.rds == nil || req.OutcomeHash == "" || req.BetDigest != d.roundBetDigest(round) || !validSettlementCarries(round, req) {
 		return resp
 	}
 	type registered struct {
@@ -88,9 +128,15 @@ func (d *LotteryService) settleBankerNetLocked(round *financeRound, runtime *rou
 	}
 	terminal.State = string(financeStateSettled)
 	terminal.UpdatedAt = time.Now().Unix()
-	terminal.Reservation.Status = "RELEASED"
-	terminal.Reservation.ExpiresAt = 0
-	terminal.Settlement = &financeSettlement{SettlementID: req.SettlementId, Mode: financeModeBankerNet, Status: financeSettlementStatusCompleted, RequestHash: fingerprint, BetDigest: req.BetDigest, OutcomeHash: req.OutcomeHash, CompletedAt: time.Now().Unix()}
+	if hasActiveReservation && !deferReservationExpire && terminal.Reservation != nil {
+		terminal.Reservation.Status = "RELEASED"
+		terminal.Reservation.ExpiresAt = 0
+	}
+	terminal.Settlement = &financeSettlement{
+		SettlementID: req.SettlementId, Reservation: reservationRef, Mode: financeModeBankerNet,
+		Status: financeSettlementStatusCompleted, RequestHash: fingerprint,
+		BetDigest: req.BetDigest, OutcomeHash: req.OutcomeHash, CompletedAt: time.Now().Unix(),
+	}
 	type economic struct {
 		item                               *services.SettlementItem
 		effective, payout, delta, exchange decimal.Decimal
@@ -170,8 +216,15 @@ func (d *LotteryService) settleBankerNetLocked(round *financeRound, runtime *rou
 		terminal.Settlement.Results = append(terminal.Settlement.Results, &financeSettlementResult{UserID: item.UserId, Code: 0, Currency: "0.00"})
 		amounts = append(amounts, economic{item, effective, payout, delta, exchange, value.banker})
 	}
-	reserved, e := decimal.NewFromString(reservation.TotalPayoutCNY)
-	if e != nil || bankerCount == 0 || totalReserved.GreaterThan(reserved) {
+	if bankerCount == 0 {
+		return resp
+	}
+	if hasActiveReservation && !deferReservationExpire {
+		reserved, e := decimal.NewFromString(round.Reservation.TotalPayoutCNY)
+		if e != nil || totalReserved.GreaterThan(reserved) {
+			return resp
+		}
+	} else if needsPool {
 		return resp
 	}
 	for _, bet := range terminal.Bets {
@@ -191,7 +244,15 @@ func (d *LotteryService) settleBankerNetLocked(round *financeRound, runtime *rou
 		resp.Code = services.ErrorCode_SYSTEM_ERROR
 		return resp
 	}
-	receipt, err := d.rds.SettleBankerBatch(req.RoundId, fingerprint, before, raw, batch, reservation.ReservationID, fmt.Sprintf("%d_%s", req.Agent, runtime.PoolSymbol), reservation.TotalPayoutCNY)
+	releaseID := ""
+	poolMember := ""
+	releaseAmount := "0"
+	if hasActiveReservation && !deferReservationExpire && round.Reservation != nil {
+		releaseID = round.Reservation.ReservationID
+		poolMember = fmt.Sprintf("%d_%s", req.Agent, runtime.PoolSymbol)
+		releaseAmount = round.Reservation.TotalPayoutCNY
+	}
+	receipt, err := d.rds.SettleBankerBatch(req.RoundId, fingerprint, before, raw, batch, releaseID, poolMember, releaseAmount)
 	if err != nil {
 		resp.Code = services.ErrorCode_SYSTEM_ERROR
 		return resp

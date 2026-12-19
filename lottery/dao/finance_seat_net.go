@@ -129,6 +129,16 @@ func (rd *RedisDao) SettleBankerBatch(roundID, fingerprint, before, terminal str
 		seen[a.UserID] = true
 		keys = append(keys, fmt.Sprintf("player_%d", a.UserID), fmt.Sprintf("gogame:cash-carry:%d:%d:%s", a.AgentID, a.UserID, a.Currency))
 	}
+	// Empty reservationID: zero-pool path — commit money + terminal without ledger/pool release.
+	if reservationID == "" {
+		keys = append(keys, "lottery_finance_rounds", marker)
+		raw, err := json.Marshal(batch)
+		if err != nil {
+			return nil, err
+		}
+		saved, err := rd.cli.Eval(context.Background(), seatNetScriptPrefix+cashwallet.Apply+seatNetScriptSuffix, keys, string(raw), roundID, fingerprint, before, terminal).Text()
+		return json.RawMessage(saved), err
+	}
 	ledger, err := rd.cli.HGet(context.Background(), "lottery:reservation_ledger", reservationID).Result()
 	if err != nil {
 		return nil, err
@@ -147,7 +157,7 @@ func (rd *RedisDao) SettleBankerBatch(roundID, fingerprint, before, terminal str
 	fields[6] = "banker_net"
 	fields[7] = strconv.FormatInt(time.Now().Unix(), 10)
 	extra, _ := json.Marshal(map[string]any{"reservationId": reservationID, "poolMember": poolMember, "amount": amount, "originalLedger": ledger, "releasedLedger": strings.Join(fields, "|")})
-	keys = append(keys, "lottery_finance_rounds", fmt.Sprintf("lottery:settle_wallet:banker:%x", sha256.Sum256([]byte(batch.ID))), "agent_reserved_data", "lottery:reservation_ledger")
+	keys = append(keys, "lottery_finance_rounds", marker, "agent_reserved_data", "lottery:reservation_ledger")
 	raw, _ := json.Marshal(batch)
 	result, err := rd.cli.Eval(context.Background(), bankerBatchPrefix+cashwallet.Apply+bankerBatchSuffix, keys, string(raw), roundID, fingerprint, before, terminal, string(extra)).Text()
 	return json.RawMessage(result), err

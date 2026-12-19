@@ -16,10 +16,6 @@ import (
 )
 
 func TestSeatNetServiceUsesAbsoluteProfitForStatisticsWithoutDebitingItAgain(t *testing.T) {
-	mr := miniredis.RunT(t)
-	dao.NewRedisDao([]string{mr.Addr()}, "", "")
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer client.Close()
 	savedCfg := config.CfgIns
 	defer func() { config.CfgIns = savedCfg }()
 	config.CfgIns = &config.Configs{Lock: &sync.RWMutex{}, Currency: &config.CurrencyMgr{Data: map[string]decimal.Decimal{"CNY": decimal.NewFromInt(1)}},
@@ -34,6 +30,10 @@ func TestSeatNetServiceUsesAbsoluteProfitForStatisticsWithoutDebitingItAgain(t *
 		{"last loser insufficient", []int64{15000, -15000}, true}, {"zero draw", []int64{0, 0}, false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			rd := dao.NewFinanceRedis(client)
 			roundID := "net-" + testCase.name
 			round := &financeRound{RoundID: roundID, Agent: 7, GameID: 92024, Level: 1, Symbol: "test-net", PoolSymbol: "test-net_1", State: "BETTING", Bets: map[string]*financeBetSnapshot{}}
 			req := &services.SettlementRequest{RoundId: roundID, SettlementId: roundID + "-settled", GameId: 92024, Agent: 7, Level: 1, Mode: financeModeSeatNet, OutcomeHash: "actual-complete-result"}
@@ -53,7 +53,7 @@ func TestSeatNetServiceUsesAbsoluteProfitForStatisticsWithoutDebitingItAgain(t *
 				effective := value.Abs()
 				req.Items = append(req.Items, &services.SettlementItem{UserId: uid, CurrencyType: "CNY", BetAmount: effective.StringFixed(2), Profit: value.StringFixed(2), Payout: effective.Add(value).StringFixed(2), NetScore: value.StringFixed(2), Pump: "0.00", Record: `{"actual":true}`, Carry: carry})
 			}
-			svc := &LotteryService{rds: dao.RedisIns(), roundLock: &sync.RWMutex{}, rounds: map[string]*financeRound{roundID: round}, testSkipPoolSideEffects: true}
+			svc := &LotteryService{rds: rd, roundLock: &sync.RWMutex{}, rounds: map[string]*financeRound{roundID: round}, testSkipPoolSideEffects: true}
 			if err := svc.saveRoundLocked(round); err != nil {
 				t.Fatal(err)
 			}
@@ -191,6 +191,162 @@ func TestSeatNetLiabilityCapReservationPaths(t *testing.T) {
 		resp := svc.settleSeatNetLocked(round, runtime, req)
 		if resp.Code != services.ErrorCode_OK {
 			t.Fatalf("settlement=%+v", resp)
+		}
+	})
+
+	t.Run("exact prepay reservation skips CanFund", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-exact-prepay", []int64{8000, -3000}, &financeReservation{
+			ReservationID: "exact-1", OutcomeHash: "prepay-scores", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.OutcomeHash = "prepay-scores"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code != services.ErrorCode_OK || resp.State != "SETTLED" {
+			t.Fatalf("settlement=%+v", resp)
+		}
+		settled := svc.rounds[round.RoundID]
+		if settled.Reservation == nil || settled.Reservation.Status != string(financeStateSettled) || !settled.Settlement.ReleaseDone {
+			t.Fatalf("exact reservation not consumed: %+v", settled.Reservation)
+		}
+	})
+
+	t.Run("exact prepay rejects different outcomeHash", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-exact-hash-mismatch", []int64{8000, -3000}, &financeReservation{
+			ReservationID: "exact-hash-1", OutcomeHash: "prepay-scores", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.OutcomeHash = "actual-settle-result"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code == services.ErrorCode_OK {
+			t.Fatalf("exact reservation must reject different outcomeHash: %+v", resp)
+		}
+	})
+
+	t.Run("missing reservationId still settles unique RESERVED round", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-lost-receipt", []int64{-5000, 5000}, &financeReservation{
+			ReservationID: "lost-1", OutcomeHash: "final-negative-net", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.ReservationId = ""
+		req.OutcomeHash = "final-negative-net"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code != services.ErrorCode_OK || resp.State != "SETTLED" {
+			t.Fatalf("lost-receipt settlement=%+v", resp)
+		}
+		settled := svc.rounds[round.RoundID]
+		if settled.Settlement == nil || settled.Settlement.Reservation != "lost-1" {
+			t.Fatalf("expected adopted reservation id, got %+v", settled.Settlement)
+		}
+		if settled.Reservation == nil || settled.Reservation.Status != string(financeStateSettled) || !settled.Settlement.ReleaseDone {
+			t.Fatalf("lost-receipt reservation not consumed: %+v", settled.Reservation)
+		}
+	})
+
+	t.Run("missing reservationId different outcomeHash defers when no pool funding", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-lost-hash-mismatch", []int64{-5000, 5000}, &financeReservation{
+			ReservationID: "lost-hash-1", OutcomeHash: "stale-win", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.ReservationId = ""
+		req.OutcomeHash = "final-negative-net"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code != services.ErrorCode_OK || resp.State != "SETTLED" {
+			t.Fatalf("zero-pool seat-net must settle with deferred reservation: %+v", resp)
+		}
+		settled := svc.rounds[round.RoundID]
+		if settled.Reservation == nil || settled.Reservation.Status != string(financeStateReserved) || settled.Settlement.ReleaseDone {
+			t.Fatalf("old reservation must stay RESERVED for expire: %+v releaseDone=%v", settled.Reservation, settled.Settlement.ReleaseDone)
+		}
+		if settled.Settlement.Reservation != "" {
+			t.Fatalf("deferred path must not bind settlement to old reservation id: %q", settled.Settlement.Reservation)
+		}
+	})
+
+	t.Run("missing reservationId different outcomeHash rejects when pool funding needed", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-lost-hash-pool", []int64{8000, -3000}, &financeReservation{
+			ReservationID: "lost-hash-pool-1", OutcomeHash: "stale-win", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.ReservationId = ""
+		req.OutcomeHash = "final-positive-net"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code == services.ErrorCode_OK {
+			t.Fatalf("positive pool seat-net must reject mismatched outcomeHash: %+v", resp)
+		}
+		if round.Reservation == nil || round.Reservation.Status != string(financeStateReserved) {
+			t.Fatalf("rejected settle must leave reservation ACTIVE/RESERVED: %+v", round.Reservation)
+		}
+	})
+
+	t.Run("missing reservationId liability cap allows different outcomeHash", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-lost-cap-hash", []int64{8000, -3000}, &financeReservation{
+			ReservationID: "lost-cap-1", OutcomeHash: "opening-estimate", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: reservationModeLiabilityCap,
+		})
+		req.ReservationId = ""
+		req.OutcomeHash = "actual-complete-result"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code != services.ErrorCode_OK || resp.State != "SETTLED" {
+			t.Fatalf("cap lost-receipt settlement=%+v", resp)
+		}
+	})
+
+	t.Run("mismatched reservationId defers when no pool funding", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-bad-res-id", []int64{-100, 100}, &financeReservation{
+			ReservationID: "real-1", OutcomeHash: "prepay", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.ReservationId = "other-id"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code != services.ErrorCode_OK || resp.State != "SETTLED" {
+			t.Fatalf("zero-pool seat-net must accept mismatched id with defer: %+v", resp)
+		}
+		settled := svc.rounds[round.RoundID]
+		if settled.Reservation == nil || settled.Reservation.Status != string(financeStateReserved) {
+			t.Fatalf("old reservation must remain for expire: %+v", settled.Reservation)
+		}
+	})
+
+	t.Run("mismatched reservationId rejects when pool funding needed", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-bad-res-id-pool", []int64{8000, -3000}, &financeReservation{
+			ReservationID: "real-pool-1", OutcomeHash: "prepay", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		req.ReservationId = "other-id"
+		resp := svc.settleSeatNetLocked(round, runtime, req)
+		if resp.Code == services.ErrorCode_OK {
+			t.Fatalf("positive pool seat-net must reject mismatched reservationId: %+v", resp)
+		}
+	})
+
+	t.Run("settled replay completes pending reservation release", func(t *testing.T) {
+		svc, _, round, req := setup(t, "net-replay-release", []int64{-1000, 1000}, &financeReservation{
+			ReservationID: "replay-1", OutcomeHash: "actual-complete-result", TotalPayoutCNY: "100.00",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Status: string(financeStateReserved), Mode: "",
+		})
+		first := svc.settleSeatNetLocked(round, runtime, req)
+		if first.Code != services.ErrorCode_OK {
+			t.Fatalf("first settle=%+v", first)
+		}
+		settled := svc.rounds[round.RoundID]
+		// Simulate: wallet settle committed but release did not persist.
+		settled.Settlement.ReleaseDone = false
+		settled.Reservation.Status = string(financeStateReserved)
+		settled.Reservation.ReleaseID = ""
+		settled.Reservation.ReleaseReason = ""
+		if err := svc.saveRoundLocked(settled); err != nil {
+			t.Fatal(err)
+		}
+		replay := svc.settleSeatNetLocked(settled, runtime, req)
+		if replay.Code != services.ErrorCode_OK {
+			t.Fatalf("replay settle=%+v", replay)
+		}
+		after := svc.rounds[round.RoundID]
+		if after.Settlement == nil || !after.Settlement.ReleaseDone {
+			t.Fatalf("replay must complete release: %+v", after.Settlement)
+		}
+		if after.Reservation == nil || after.Reservation.Status != string(financeStateSettled) {
+			t.Fatalf("replay must mark reservation settled: %+v", after.Reservation)
 		}
 	})
 }

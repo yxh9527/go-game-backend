@@ -2,13 +2,16 @@ package dao
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
-	"strconv"
-	"time"
 )
 
 var (
@@ -87,6 +90,7 @@ redis.call("SET", markerKey, markerValue, "EX", markerTTL)
 return {2, updated}
 `)
 	// tryReservePoolScript 原子检查可用奖池并增加预留，避免并发预赔透支。
+	// 剩余额度 = basePool - current；不足则拒绝（对齐 SCRATCH_POOL_INSUFFICIENT）。
 	tryReservePoolScript = redis.NewScript(`
 local current = tonumber(redis.call("ZSCORE", KEYS[1], ARGV[1]) or "0")
 local basePool = tonumber(ARGV[2])
@@ -94,7 +98,13 @@ local requested = tonumber(ARGV[3])
 if requested < 0 then
     return 0
 end
-redis.call("ZINCRBY", KEYS[1], requested, ARGV[1])
+-- 0 增量不占 Q：池被其它在途预留占满时仍应成功。
+if requested > 0 then
+  if basePool - current + 0.0000001 < requested then
+      return 0
+  end
+  redis.call("ZINCRBY", KEYS[1], requested, ARGV[1])
+end
 return 1
 `)
 	// releasePoolReservationScript 校验预留余额后再释放，防止重复释放影响其他牌局。
@@ -132,7 +142,13 @@ local requested = tonumber(ARGV[3])
 if requested < 0 then
   return 0
 end
-redis.call("ZINCRBY", KEYS[1], requested, ARGV[1])
+-- 0 增量只写 ledger，不要求 basePool-current >= 0。
+if requested > 0 then
+  if basePool - current + 0.0000001 < requested then
+    return 0
+  end
+  redis.call("ZINCRBY", KEYS[1], requested, ARGV[1])
+end
 redis.call("HSET", KEYS[2], reservationId, ARGV[5])
 return 1
 `)
@@ -178,6 +194,7 @@ return 1
 	// adjustReservationLedgerScript：LIABILITY_CAP 差额调整，保持 ACTIVE。
 	// ARGV: poolMember, basePool, reservationId, oldAmount, newAmount, activeLedgerValue
 	// 返回：0 失败；1 成功；2 ledger 缺失且不允许（由 Go 侧决定是否 migrate 后重试）。
+	// 差额上调同样受剩余额度约束；ledger 已是目标金额时幂等成功（防重复预留）。
 	adjustReservationLedgerScript = redis.NewScript(`
 local reservationId = ARGV[3]
 local existing = redis.call("HGET", KEYS[2], reservationId)
@@ -188,11 +205,26 @@ local status = string.match(existing, "^([^|]+)")
 if status ~= "ACTIVE" then
   return 0
 end
+local basePool = tonumber(ARGV[2])
 local oldAmount = tonumber(ARGV[4])
 local newAmount = tonumber(ARGV[5])
+local savedStatus,savedAmount=string.match(existing,'^([^|]*)|([^|]*)|')
+if not savedStatus then
+  return 0
+end
+if tonumber(savedAmount) == newAmount then
+  redis.call("HSET", KEYS[2], reservationId, ARGV[6])
+  return 1
+end
+if tonumber(savedAmount) ~= oldAmount then
+  return 0
+end
 local delta = newAmount - oldAmount
 local current = tonumber(redis.call("ZSCORE", KEYS[1], ARGV[1]) or "0")
 if delta > 0 then
+  if basePool - current + 0.0000001 < delta then
+    return 0
+  end
   redis.call("ZINCRBY", KEYS[1], delta, ARGV[1])
 elseif delta < 0 then
   local released = -delta
@@ -209,13 +241,102 @@ end
 redis.call("HSET", KEYS[2], reservationId, ARGV[6])
 return 1
 `)
+	// replaceReserveWithLedgerScript：原子释放旧 id + 预留下新 id；失败整体回滚，旧账仍 ACTIVE。
+	// KEYS[1]=agent_reserved_data KEYS[2]=lottery:reservation_ledger
+	// ARGV: poolMember, basePool, oldAmount, oldReservationId, newAmount, newReservationId,
+	//       releasedLedgerValue(old), activeLedgerValue(new), roundId
+	// 返回：0 额度不足；1 成功；2 旧预留非 ACTIVE/校验失败；3 新 id 已 RELEASED；4 新 id 已 ACTIVE。
+	replaceReserveWithLedgerScript = redis.NewScript(`
+local oldId = ARGV[4]
+local newId = ARGV[6]
+local oldExisting = redis.call("HGET", KEYS[2], oldId)
+if not oldExisting then
+  return 2
+end
+local savedStatus,savedAmount,savedRelease,savedRound,savedAgent,savedPool=string.match(oldExisting,'^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|')
+if not savedStatus or savedStatus ~= "ACTIVE" or savedRound ~= ARGV[9] or savedAgent..'_'..savedPool ~= ARGV[1] or tonumber(savedAmount) ~= tonumber(ARGV[3]) then
+  return 2
+end
+local newExisting = redis.call("HGET", KEYS[2], newId)
+if newExisting then
+  local newStatus = string.match(newExisting, "^([^|]+)")
+  if newStatus == "ACTIVE" then
+    return 4
+  end
+  return 3
+end
+local current = tonumber(redis.call("ZSCORE", KEYS[1], ARGV[1]) or "0")
+local basePool = tonumber(ARGV[2])
+local oldAmount = tonumber(ARGV[3])
+local newAmount = tonumber(ARGV[5])
+if newAmount < 0 or oldAmount < 0 then
+  return 0
+end
+if current + 0.0000001 < oldAmount then
+  return 2
+end
+local delta = newAmount - oldAmount
+if delta > 0 then
+  if basePool - current + 0.0000001 < delta then
+    return 0
+  end
+  redis.call("ZINCRBY", KEYS[1], delta, ARGV[1])
+elseif delta < 0 then
+  local updated = current + delta
+  if updated <= 0.0000001 then
+    redis.call("ZREM", KEYS[1], ARGV[1])
+  else
+    redis.call("ZADD", KEYS[1], updated, ARGV[1])
+  end
+end
+redis.call("HSET", KEYS[2], oldId, ARGV[7])
+redis.call("HSET", KEYS[2], newId, ARGV[8])
+return 1
+`)
+	// restoreReleasedReservationScript：将 RELEASED ledger 恢复为 ACTIVE 并加回 Q。
+	// KEYS[1]=agent_reserved_data KEYS[2]=lottery:reservation_ledger
+	// ARGV: poolMember, amount, reservationId, roundId, activeLedgerValue
+	// 返回：0 失败；1 本次恢复；2 已是 ACTIVE（幂等，不加 Q）。
+	restoreReleasedReservationScript = redis.NewScript(`
+local reservationId = ARGV[3]
+local existing = redis.call("HGET", KEYS[2], reservationId)
+if not existing then
+  return 0
+end
+local savedStatus,savedAmount,savedRelease,savedRound,savedAgent,savedPool=string.match(existing,'^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|')
+if not savedStatus or savedRound ~= ARGV[4] or savedAgent..'_'..savedPool ~= ARGV[1] or tonumber(savedAmount) ~= tonumber(ARGV[2]) then
+  return 0
+end
+if savedStatus == "ACTIVE" then
+  return 2
+end
+if savedStatus ~= "RELEASED" then
+  return 0
+end
+local amount = tonumber(ARGV[2])
+if amount < 0 then
+  return 0
+end
+if amount > 0 then
+  redis.call("ZINCRBY", KEYS[1], amount, ARGV[1])
+end
+redis.call("HSET", KEYS[2], reservationId, ARGV[5])
+return 1
+`)
 )
 
 const (
 	reservationLedgerRedisKey = "lottery:reservation_ledger"
 	financeReconcileSetKey    = "lottery:finance_reconcile"
+	financeReconcileIntentKey = "lottery:finance_reconcile_intent"
 	settleWalletMarkerPrefix  = "lottery:settle_wallet:"
 	SettleWalletMarkerTTLSec  = int32(7 * 24 * 3600)
+)
+
+// FinanceReconcile 补偿动作类型。
+const (
+	FinanceReconcileRestoreReservation = "restoreReservation"
+	FinanceReconcileReleaseOrphan      = "releaseOrphan"
 )
 
 // ReservationLedger 状态。
@@ -246,6 +367,40 @@ type ReleaseWithLedgerResult struct {
 	AlreadyReleased bool
 }
 
+// ReplaceReserveWithLedgerResult 原子换预留结果。
+type ReplaceReserveWithLedgerResult struct {
+	Ok bool
+	// OldNotActive：旧 reservationId 非 ACTIVE 或 round/agent/金额校验失败。
+	OldNotActive bool
+	// NewConflict：新 reservationId 已存在（ACTIVE 或 RELEASED）。
+	NewConflict bool
+	// NewAlreadyActive：新 id 已是 ACTIVE（不应复用纳米 id，视为冲突）。
+	NewAlreadyActive bool
+}
+
+// RestoreWithLedgerResult 恢复 RELEASED→ACTIVE 结果。
+type RestoreWithLedgerResult struct {
+	Ok             bool
+	AlreadyActive  bool
+}
+
+// FinanceReconcileAction 落盘失败后的可重试账本补偿动作。
+type FinanceReconcileAction struct {
+	Type          string `json:"type"`
+	ReservationID string `json:"reservationId"`
+	Amount        string `json:"amount"`
+	ReleaseID     string `json:"releaseId,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+// FinanceReconcileIntent 按 round 持久化的补偿意图，drain 可重复执行至一致。
+type FinanceReconcileIntent struct {
+	RoundID    string                   `json:"roundId"`
+	Agent      int64                    `json:"agent"`
+	PoolSymbol string                   `json:"poolSymbol"`
+	Actions    []FinanceReconcileAction `json:"actions"`
+}
+
 func EncodeReservationLedger(
 	status, amount, releaseID, roundID string,
 	agent int64,
@@ -266,6 +421,22 @@ func ParseReservationLedgerStatus(raw string) string {
 		}
 	}
 	return raw
+}
+
+// ParseReservationLedgerAmount 读取 ACTIVE|amount|... 中的金额字段；格式异常返回 0。
+func ParseReservationLedgerAmount(raw string) decimal.Decimal {
+	if raw == "" {
+		return decimal.Zero
+	}
+	parts := strings.Split(raw, "|")
+	if len(parts) < 2 {
+		return decimal.Zero
+	}
+	amount, err := decimal.NewFromString(parts[1])
+	if err != nil {
+		return decimal.Zero
+	}
+	return amount
 }
 
 func SettleWalletMarkerKey(settlementID string, userID uint32) string {
@@ -483,6 +654,118 @@ func (rd *RedisDao) ReleaseAgentReservedWithLedger(
 	}
 }
 
+func (rd *RedisDao) ReplaceAgentReservedWithLedger(
+	agentID int64,
+	symbol string,
+	basePool, oldAmount, newAmount decimal.Decimal,
+	oldReservationID, newReservationID, roundID string,
+) (ReplaceReserveWithLedgerResult, error) {
+	if oldReservationID == "" || newReservationID == "" {
+		return ReplaceReserveWithLedgerResult{}, fmt.Errorf("reservationId required")
+	}
+	if oldReservationID == newReservationID {
+		return ReplaceReserveWithLedgerResult{}, fmt.Errorf("replace requires distinct reservationId")
+	}
+	key := fmt.Sprintf("%d_%s", agentID, symbol)
+	now := time.Now().Unix()
+	releasedLedger := EncodeReservationLedger(
+		ReservationLedgerReleased,
+		oldAmount.String(),
+		fmt.Sprintf("replace:%s:%s", roundID, oldReservationID),
+		roundID,
+		agentID,
+		symbol,
+		"REPLACE",
+		now,
+	)
+	activeLedger := EncodeReservationLedger(
+		ReservationLedgerActive,
+		newAmount.String(),
+		"",
+		roundID,
+		agentID,
+		symbol,
+		"",
+		now,
+	)
+	code, err := replaceReserveWithLedgerScript.Run(
+		context.Background(),
+		rd.cli,
+		[]string{"agent_reserved_data", reservationLedgerRedisKey},
+		key,
+		basePool.String(),
+		oldAmount.String(),
+		oldReservationID,
+		newAmount.String(),
+		newReservationID,
+		releasedLedger,
+		activeLedger,
+		roundID,
+	).Int64()
+	if err != nil {
+		return ReplaceReserveWithLedgerResult{}, err
+	}
+	switch code {
+	case 0:
+		return ReplaceReserveWithLedgerResult{Ok: false}, nil
+	case 1:
+		return ReplaceReserveWithLedgerResult{Ok: true}, nil
+	case 2:
+		return ReplaceReserveWithLedgerResult{OldNotActive: true}, nil
+	case 3:
+		return ReplaceReserveWithLedgerResult{NewConflict: true}, nil
+	case 4:
+		return ReplaceReserveWithLedgerResult{NewConflict: true, NewAlreadyActive: true}, nil
+	default:
+		return ReplaceReserveWithLedgerResult{}, fmt.Errorf("unknown replaceReserveWithLedger status: %d", code)
+	}
+}
+
+func (rd *RedisDao) RestoreReleasedReservationWithLedger(
+	agentID int64,
+	symbol string,
+	amount decimal.Decimal,
+	reservationID, roundID string,
+) (RestoreWithLedgerResult, error) {
+	if reservationID == "" {
+		return RestoreWithLedgerResult{}, fmt.Errorf("reservationId required")
+	}
+	key := fmt.Sprintf("%d_%s", agentID, symbol)
+	activeLedger := EncodeReservationLedger(
+		ReservationLedgerActive,
+		amount.String(),
+		"",
+		roundID,
+		agentID,
+		symbol,
+		"RESTORE",
+		time.Now().Unix(),
+	)
+	code, err := restoreReleasedReservationScript.Run(
+		context.Background(),
+		rd.cli,
+		[]string{"agent_reserved_data", reservationLedgerRedisKey},
+		key,
+		amount.String(),
+		reservationID,
+		roundID,
+		activeLedger,
+	).Int64()
+	if err != nil {
+		return RestoreWithLedgerResult{}, err
+	}
+	switch code {
+	case 0:
+		return RestoreWithLedgerResult{Ok: false}, nil
+	case 1:
+		return RestoreWithLedgerResult{Ok: true}, nil
+	case 2:
+		return RestoreWithLedgerResult{Ok: true, AlreadyActive: true}, nil
+	default:
+		return RestoreWithLedgerResult{}, fmt.Errorf("unknown restoreReleasedReservation status: %d", code)
+	}
+}
+
 func (rd *RedisDao) AdjustAgentReservedWithLedger(
 	agentID int64,
 	symbol string,
@@ -589,6 +872,46 @@ func (rd *RedisDao) PopFinanceReconcileRounds(limit int64) ([]string, error) {
 	}
 	_ = rd.cli.SRem(context.Background(), financeReconcileSetKey, members...).Err()
 	return ids, nil
+}
+
+func (rd *RedisDao) SaveFinanceReconcileIntent(intent FinanceReconcileIntent) error {
+	if intent.RoundID == "" || rd.cli == nil {
+		return nil
+	}
+	raw, err := json.Marshal(intent)
+	if err != nil {
+		return err
+	}
+	pipe := rd.cli.TxPipeline()
+	pipe.HSet(context.Background(), financeReconcileIntentKey, intent.RoundID, string(raw))
+	pipe.SAdd(context.Background(), financeReconcileSetKey, intent.RoundID)
+	_, err = pipe.Exec(context.Background())
+	return err
+}
+
+func (rd *RedisDao) GetFinanceReconcileIntent(roundID string) (*FinanceReconcileIntent, error) {
+	if roundID == "" || rd.cli == nil {
+		return nil, nil
+	}
+	raw, err := rd.cli.HGet(context.Background(), financeReconcileIntentKey, roundID).Result()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var intent FinanceReconcileIntent
+	if err := json.Unmarshal([]byte(raw), &intent); err != nil {
+		return nil, err
+	}
+	return &intent, nil
+}
+
+func (rd *RedisDao) ClearFinanceReconcileIntent(roundID string) error {
+	if roundID == "" || rd.cli == nil {
+		return nil
+	}
+	return rd.cli.HDel(context.Background(), financeReconcileIntentKey, roundID).Err()
 }
 
 func (rd *RedisDao) CreditPlayerCurrencyWithSettleMarker(

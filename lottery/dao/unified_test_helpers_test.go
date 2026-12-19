@@ -1,6 +1,3 @@
 package dao
 
-import "github.com/redis/go-redis/v9"
-
-func NewRedisDaoWithClient(cli redis.UniversalClient) *RedisDao { return &RedisDao{cli: cli} }
-func SetRedisDaoForTest(rd *RedisDao)                           { redisDao = rd }
+// Test helpers live in test_support.go so unified package tests can import them.

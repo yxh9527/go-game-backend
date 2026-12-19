@@ -206,12 +206,13 @@ func (gcm *GameCacheMgr) ApplyPoolChange(
 	)
 }
 
-func (gcm *GameCacheMgr) TryReservePool(agentID int64, symbol string, amount decimal.Decimal) (bool, error) {
+// TryReservePool 用 poolValue+itemBase 作为 basePool，与 CanAffordAward 口径一致。
+func (gcm *GameCacheMgr) TryReservePool(agentID int64, symbol string, amount, itemBase decimal.Decimal) (bool, error) {
 	agent := gcm.GetAgent(agentID)
 	agent.lock.Lock()
 	defer agent.lock.Unlock()
 
-	basePool := poolValue(agent.GetGame(symbol))
+	basePool := poolValue(agent.GetGame(symbol)).Add(itemBase)
 	return RedisIns().TryReserveAgentPool(agentID, symbol, basePool, amount)
 }
 
@@ -220,14 +221,33 @@ func (gcm *GameCacheMgr) TryReservePoolWithLedger(
 	symbol string,
 	amount decimal.Decimal,
 	reservationID, roundID string,
+	itemBase decimal.Decimal,
 ) (ReserveWithLedgerResult, error) {
 	agent := gcm.GetAgent(agentID)
 	agent.lock.Lock()
 	defer agent.lock.Unlock()
 
-	basePool := poolValue(agent.GetGame(symbol))
+	basePool := poolValue(agent.GetGame(symbol)).Add(itemBase)
 	return RedisIns().TryReserveAgentPoolWithLedger(
 		agentID, symbol, basePool, amount, reservationID, roundID,
+	)
+}
+
+func (gcm *GameCacheMgr) ReplaceReservePoolWithLedger(
+	agentID int64,
+	symbol string,
+	oldAmount, newAmount decimal.Decimal,
+	oldReservationID, newReservationID, roundID string,
+	itemBase decimal.Decimal,
+) (ReplaceReserveWithLedgerResult, error) {
+	agent := gcm.GetAgent(agentID)
+	agent.lock.Lock()
+	defer agent.lock.Unlock()
+
+	basePool := poolValue(agent.GetGame(symbol)).Add(itemBase)
+	return RedisIns().ReplaceAgentReservedWithLedger(
+		agentID, symbol, basePool, oldAmount, newAmount,
+		oldReservationID, newReservationID, roundID,
 	)
 }
 
@@ -310,17 +330,76 @@ func (gcm *GameCacheMgr) ReleasePoolReservationWithLedger(
 	return result
 }
 
+func (gcm *GameCacheMgr) RestorePoolReservationWithLedger(
+	agentID int64,
+	symbol string,
+	amount decimal.Decimal,
+	reservationID, roundID string,
+) RestoreWithLedgerResult {
+	qBefore := RedisIns().GetAgentReserved(agentID, symbol)
+	result, err := RedisIns().RestoreReleasedReservationWithLedger(
+		agentID, symbol, amount, reservationID, roundID,
+	)
+	if err != nil {
+		zap.L().Error("预留恢复ACTIVE失败",
+			zap.Int64("agentId", agentID),
+			zap.String("poolSymbol", symbol),
+			zap.String("amountCny", amount.String()),
+			zap.String("reservationId", reservationID),
+			zap.String("roundId", roundID),
+			zap.String("qBefore", qBefore.String()),
+			zap.Error(err),
+		)
+		return RestoreWithLedgerResult{}
+	}
+	if !result.Ok {
+		zap.L().Error("预留恢复ACTIVE被拒绝",
+			zap.Int64("agentId", agentID),
+			zap.String("poolSymbol", symbol),
+			zap.String("amountCny", amount.String()),
+			zap.String("reservationId", reservationID),
+			zap.String("roundId", roundID),
+			zap.String("qBefore", qBefore.String()),
+		)
+		return result
+	}
+	qAfter := RedisIns().GetAgentReserved(agentID, symbol)
+	if result.AlreadyActive {
+		zap.L().Info("预留恢复ACTIVE幂等跳过",
+			zap.Int64("agentId", agentID),
+			zap.String("poolSymbol", symbol),
+			zap.String("amountCny", amount.String()),
+			zap.String("reservationId", reservationID),
+			zap.String("roundId", roundID),
+			zap.String("qBefore", qBefore.String()),
+			zap.String("qAfter", qAfter.String()),
+		)
+		return result
+	}
+	zap.L().Info("预留恢复ACTIVE成功",
+		zap.Int64("agentId", agentID),
+		zap.String("poolSymbol", symbol),
+		zap.String("amountCny", amount.String()),
+		zap.String("reservationId", reservationID),
+		zap.String("roundId", roundID),
+		zap.String("qBefore", qBefore.String()),
+		zap.String("qAfter", qAfter.String()),
+	)
+	return result
+}
+
 func (gcm *GameCacheMgr) AdjustPoolReservationWithLedger(
 	agentID int64,
 	symbol string,
 	oldAmount, newAmount decimal.Decimal,
 	reservationID, roundID string,
+	itemBase decimal.Decimal,
 ) (bool, error) {
 	agent := gcm.GetAgent(agentID)
 	agent.lock.Lock()
 	defer agent.lock.Unlock()
 
-	basePool := poolValue(agent.GetGame(symbol))
+	basePool := poolValue(agent.GetGame(symbol)).Add(itemBase)
 	qBefore := RedisIns().GetAgentReserved(agentID, symbol)
 	ok, err := RedisIns().AdjustAgentReservedWithLedger(
 		agentID, symbol, basePool, oldAmount, newAmount, reservationID, roundID,
