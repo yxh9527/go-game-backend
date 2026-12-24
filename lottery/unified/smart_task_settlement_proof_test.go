@@ -45,7 +45,11 @@ func TestSmartTaskProofUsesOriginalCompletedFinancialStateAndReplacesCallerMarke
 	if proof.Version != 1 || proof.Mode != financeModeNormal || proof.State != string(financeStateSettled) || proof.RoundID != round.RoundID || proof.SettlementID != round.Settlement.SettlementID || proof.CompletedAt != round.Settlement.CompletedAt || proof.TaskID != "7:42:fixed-one" || proof.AttemptID != "attempt-one" || proof.Inning != 1 {
 		t.Fatal(proof)
 	}
-	if string(envelope["actualResult"]) != `{"banker":[1,2],"player":[3,4]}` || !strings.Contains(string(envelope["completedDisplayReport"]), `"attempt-one"`) {
+	var personal map[string]json.RawMessage
+	if err := json.Unmarshal(envelope["userCenter"], &personal); err != nil {
+		t.Fatal(err)
+	}
+	if string(envelope["actualResult"]) != `{"banker":[1,2],"player":[3,4]}` || personal == nil || strings.Contains(rows[0].Log, "completedDisplayReport") {
 		t.Fatal("original log detail changed", rows[0].Log)
 	}
 	if rows[0].Balance != 12.34 || rows[0].Bet != 1 || rows[0].Win != 1 || rows[0].RowVersion != 123456789 || round.Settlement.Reports[0].Log != original {
@@ -125,12 +129,12 @@ func TestNewSmartTaskProofCannotBeIssuedForUnconfirmedOrMismatchedMoney(t *testi
 	}
 }
 
-func TestLegacyAcceptedSmartReportsKeepTheirOriginalFormatOnHotUpdate(t *testing.T) {
+func TestLegacyAcceptedSmartReportsKeepFinancialFieldsAndDropDisplayCopies(t *testing.T) {
 	round := smartProofRound()
 	round.Settlement.SmartTaskProofVersion = 0
 	original := round.Settlement.Reports[0].Log
 	rows, err := settlementReportBatch(round)
-	if err != nil || rows[0].Log != original || rows[0].RowVersion != round.Settlement.Reports[0].RowVersion {
+	if err != nil || rows[0].RowVersion != round.Settlement.Reports[0].RowVersion || strings.Contains(rows[0].Log, "completedDisplayReport") || !strings.Contains(rows[0].Log, "actualResult") || original == rows[0].Log {
 		t.Fatal("hot update changed previously accepted report payload", err)
 	}
 	// Ordinary and non-object historical logs retain their established format.

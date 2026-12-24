@@ -88,7 +88,7 @@ func (d *gogameStorageService) Call(ctx context.Context, req *services.GogameSto
 		if err = dao.DecodeGogameJSON(req.Payload, &query); err == nil {
 			value, err = repository.ScratchHistory(ctx, d.es, query)
 		}
-	} else if req.Operation == "userCenter" || req.Operation == "userCenterWrite" || req.Operation == "holdemReplayWrite" {
+	} else if req.Operation == "userCenter" || req.Operation == "holdemReplayWrite" || req.Operation == "roomHistoryWrite" {
 		repository, ok := d.db.(*dao.DBDao)
 		if !ok || d.es == nil {
 			return nil, status.Error(codes.Unavailable, "user-center data source unavailable")
@@ -99,16 +99,19 @@ func (d *gogameStorageService) Call(ctx context.Context, req *services.GogameSto
 			if err = dao.DecodeGogameJSON(req.Payload, &query); err == nil {
 				value, err = repository.UserCenter(ctx, d.es, query)
 			}
+		} else if req.Operation == "roomHistoryWrite" {
+			var input struct {
+				Records []dao.RoomHandHistoryRecord `json:"records"`
+			}
+			if err = dao.DecodeGogameJSON(req.Payload, &input); err == nil {
+				value, err = repository.WriteRoomHandHistory(ctx, d.es, input.Records)
+			}
 		} else {
 			var input struct {
 				Records []dao.UserCenterRecord `json:"records"`
 			}
 			if err = dao.DecodeGogameJSON(req.Payload, &input); err == nil {
-				if req.Operation == "holdemReplayWrite" {
-					value, err = repository.WriteHoldemReplays(ctx, d.es, input.Records)
-				} else {
-					value, err = repository.WriteUserCenter(ctx, d.es, input.Records)
-				}
+				value, err = repository.WriteHoldemReplays(ctx, d.es, input.Records)
 			}
 		}
 	} else {

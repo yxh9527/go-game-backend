@@ -15,12 +15,9 @@ import (
 
 const retentionLeaseKey = "gogame:web-api:history-retention:lease"
 
-// Calendar months in UTC; clamp end-of-month instead of rolling into March.
+// Delete at day 29 so the ten-minute job has a full day of retention margin.
 func gameHistoryCutoff(now time.Time) time.Time {
-	now = now.UTC()
-	month := time.Date(now.Year(), now.Month()-2, 1, 0, 0, 0, 0, time.UTC)
-	last := month.AddDate(0, 1, -1).Day()
-	return time.Date(month.Year(), month.Month(), min(now.Day(), last), now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), time.UTC)
+	return now.UTC().Add(-29 * 24 * time.Hour)
 }
 
 type historyExpiry struct {
@@ -33,16 +30,26 @@ func gameHistoryExpirationTargets(cutoff time.Time) []historyExpiry {
 	expired := func(field string, until int64) *elastic.RangeQuery {
 		return elastic.NewRangeQuery(field).Gt(0).Lt(until)
 	}
+	missing := func(field string) *elastic.BoolQuery {
+		return elastic.NewBoolQuery().MustNot(elastic.NewExistsQuery(field))
+	}
+	expiredOrMissing := func(field string, until int64) elastic.Query {
+		return elastic.NewBoolQuery().Should(expired(field, until), elastic.NewRangeQuery(field).Lte(0), missing(field)).MinimumNumberShouldMatch(1)
+	}
 	legacy := func(current, old string) elastic.Query {
-		return elastic.NewBoolQuery().Should(expired(current, sec), elastic.NewBoolQuery().MustNot(elastic.NewExistsQuery(current)).Filter(expired(old, sec))).MinimumNumberShouldMatch(1)
+		return elastic.NewBoolQuery().Should(
+			expired(current, sec),
+			missing(current).Filter(expired(old, sec)),
+			missing(current).Filter(missing(old)),
+		).MinimumNumberShouldMatch(1)
 	}
 	return []historyExpiry{
-		{esindex.Settlement(), expired("playedDate", ms)},
-		{esindex.FlowingWater(), expired("createTime", sec)},
+		{esindex.Settlement(), expiredOrMissing("playedDate", ms)},
+		{esindex.FlowingWater(), expiredOrMissing("createTime", sec)},
 		{esindex.FlowingWaterLegacy(), legacy("createTime", "beginTime")},
-		{esindex.PoolRecordLog(), elastic.NewBoolQuery().Should(expired("ts", sec), elastic.NewBoolQuery().MustNot(elastic.NewExistsQuery("ts")).Filter(legacy("createTime", "beginTime"))).MinimumNumberShouldMatch(1)},
-		{esindex.Name("gogame_records"), expired("endedAt", ms)},
-		{esindex.Name("gogame_replays"), expired("endedAt", ms)},
+		{esindex.PoolRecordLog(), elastic.NewBoolQuery().Should(expiredOrMissing("ts", sec), missing("ts").Filter(legacy("createTime", "beginTime"))).MinimumNumberShouldMatch(1)},
+		{esindex.GogameRoomRecords(), expiredOrMissing("endedAt", ms)},
+		{esindex.Name("gogame_replays"), expiredOrMissing("endedAt", ms)},
 	}
 }
 

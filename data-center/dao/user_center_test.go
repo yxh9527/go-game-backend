@@ -83,34 +83,6 @@ func TestUserCenterStorageErrorsAreNotEmptySuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-func TestUserCenterWritesOnlyCompletedDisplayRecords(t *testing.T) {
-	calls := 0
-	dd, es, _ := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		body, _ := io.ReadAll(r.Body)
-		text := string(body)
-		if !strings.Contains(text, `"create"`) || strings.Contains(text, "cash-ledger") {
-			t.Error("unexpected record write", text)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"errors":false,"items":[{"create":{"status":201}}]}`)
-	})
-	balance := int64(1000)
-	record := UserCenterRecord{ID: "7:holdem:1:one:42", UserID: 42, AgentID: 7, Currency: "CNY", GameID: "holdem", RoomType: 19, RoomID: 700000, Inning: 1, EndedAt: time.Now().UnixMilli(), EffectiveBet: 100, Net: 50, Balance: &balance, Players: json.RawMessage(`[]`), Detail: json.RawMessage(`{}`)}
-	if _, err := dd.writeCenterRecords(context.Background(), es, []UserCenterRecord{record}, centerIndex()); err != nil {
-		t.Fatal("existing record should stay original", err)
-	}
-	if calls != 1 {
-		t.Fatal(calls)
-	}
-	record.Net = cashMax + 1
-	if _, err := dd.writeCenterRecords(context.Background(), es, []UserCenterRecord{record}, centerIndex()); status.Code(err) != codes.InvalidArgument {
-		t.Fatal(err)
-	}
-	if calls != 1 {
-		t.Fatal("invalid display record was written")
-	}
-}
 func TestUserCenterFundsMergeExistingSourcesWithCorrectUnits(t *testing.T) {
 	now := time.Now().UnixMilli()
 	dd, es, q := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {

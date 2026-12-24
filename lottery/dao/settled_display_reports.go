@@ -2,15 +2,10 @@ package dao
 
 import (
 	"app/entity"
-	"app/esindex"
 	"bytes"
-	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/olivere/elastic/v7"
 	"github.com/shopspring/decimal"
-	"time"
 )
 
 // The display document is captured by the game before settlement commit and
@@ -87,52 +82,4 @@ func settledDisplayDocuments(record *entity.CacheRecordsReq) (map[string]any, er
 	delete(report, "replayOnly")
 	delete(report, "aggregate")
 	return report, nil
-}
-
-func (es *ESDao) BulkSettledDisplayReports(records []*entity.CacheRecordsReq) error {
-	if es == nil || es.Client == nil {
-		return fmt.Errorf("ES unavailable")
-	}
-	bulk := es.Client.Bulk().Retrier(elastic.NewStopRetrier())
-	count := 0
-	for _, financial := range records {
-		report, err := settledDisplayDocuments(financial)
-		if err != nil {
-			return err
-		}
-		if report == nil {
-			continue
-		}
-		id := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s", financial.AgentId, financial.UserId, financial.Currency, report["id"]))))
-		bulk.Add(elastic.NewBulkIndexRequest().Index(esindex.Name("gogame_records")).Id(id).OpType("create").Doc(report))
-		count++
-		detail := report["detail"].(map[string]any)
-		if detail["replay"] != nil {
-			bulk.Add(elastic.NewBulkIndexRequest().Index(esindex.Name("gogame_replays")).Id(id).OpType("create").Doc(report))
-			count++
-		}
-	}
-	if count == 0 {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	response, err := bulk.Do(ctx)
-	if err != nil {
-		return err
-	}
-	if response == nil || len(response.Items) != count {
-		return fmt.Errorf("final display bulk response incomplete")
-	}
-	for _, item := range response.Items {
-		if len(item) != 1 {
-			return fmt.Errorf("invalid final display bulk item")
-		}
-		for _, result := range item {
-			if result == nil || result.Status < 200 || result.Status >= 300 && result.Status != 409 {
-				return fmt.Errorf("final display indexing failed")
-			}
-		}
-	}
-	return nil
 }

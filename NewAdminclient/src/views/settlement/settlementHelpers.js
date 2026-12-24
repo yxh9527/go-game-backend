@@ -53,10 +53,13 @@ export const parseMaybeJson = (value) => {
   return current;
 };
 
+export const settlementReport = (row) => {
+  const log = parseMaybeJson(row.detail || row.log);
+  return log && (log.userCenter || log.completedDisplayReport);
+};
+
 export const settlementRoundNumber = (row) => {
-  if (row.financialRoundID && row.roundID) return row.roundID;
-  const log = parseMaybeJson(row.log);
-  const report = log && log.completedDisplayReport;
+  const report = settlementReport(row);
   if (report) {
     const ticket = report.detail && report.detail.serialFull;
     if ((report.roomType === 61 || report.roomType === 63) && ticket) return String(ticket);
@@ -65,6 +68,7 @@ export const settlementRoundNumber = (row) => {
       return String(report.roomId) + report.inning;
     }
   }
+  if (row.financialRoundID && row.roundID) return row.roundID;
   return row.roundID || row.roundId || row.officeNumber || "";
 };
 

@@ -60,6 +60,12 @@ func settlementBillBatch(round *financeRound) ([]*entity.CacheBillsReq, error) {
 	for _, report := range reports {
 		owners[report.UserId] = report
 	}
+	financialOwners := map[uint32]*entity.CacheRecordsReq{}
+	for _, report := range settlement.Reports {
+		if report != nil {
+			financialOwners[report.UserId] = report
+		}
+	}
 	rows := make([]*entity.CacheBillsReq, 0, len(settlement.Bills))
 	seen := map[uint32]bool{}
 	for _, source := range settlement.Bills {
@@ -67,14 +73,16 @@ func settlementBillBatch(round *financeRound) ([]*entity.CacheBillsReq, error) {
 			return nil, fmt.Errorf("invalid original settlement bill")
 		}
 		report := owners[source.UserId]
-		if report == nil || report.Currency != source.Currency || report.Symbol != source.Symbol {
+		financial := financialOwners[source.UserId]
+		if report == nil || financial == nil || report.Currency != source.Currency ||
+			report.Symbol != source.Symbol || financial.Currency != source.Currency || financial.Symbol != source.Symbol {
 			return nil, fmt.Errorf("bill has no matching confirmed account")
 		}
 		if normalMode {
-			if math.IsNaN(report.Win) || math.IsInf(report.Win, 0) {
+			if math.IsNaN(financial.Win) || math.IsInf(financial.Win, 0) {
 				return nil, fmt.Errorf("invalid original payout amount")
 			}
-			amount, err := parseMoney(decimal.NewFromFloat(report.Win).String())
+			amount, err := parseMoney(decimal.NewFromFloat(financial.Win).String())
 			description := "settlement"
 			if settlement.Mode == financeModeVoidRefund {
 				description = "void_refund"
@@ -92,7 +100,7 @@ func settlementBillBatch(round *financeRound) ([]*entity.CacheBillsReq, error) {
 		rows = append(rows, &copy)
 		seen[source.UserId] = true
 	}
-	for user, report := range owners {
+	for user, report := range financialOwners {
 		if (netMode || report.Win > 0) && !seen[user] {
 			return nil, fmt.Errorf("final bills do not cover confirmed payable accounts")
 		}

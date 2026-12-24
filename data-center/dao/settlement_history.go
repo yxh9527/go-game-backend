@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"github.com/olivere/elastic/v7"
 	"github.com/shopspring/decimal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"sort"
 	"time"
 )
@@ -15,36 +17,53 @@ import (
 // never a fallback authority for a cash game history request.
 func settlementHistoryRecord(financial *entity.CacheRecordsReq) (*UserCenterRecord, error) {
 	var envelope struct {
-		Report json.RawMessage `json:"completedDisplayReport"`
+		Metadata json.RawMessage `json:"userCenter"`
+		Legacy   json.RawMessage `json:"completedDisplayReport"`
 	}
-	if json.Unmarshal([]byte(financial.Log), &envelope) != nil || len(envelope.Report) == 0 {
+	if json.Unmarshal([]byte(financial.Log), &envelope) != nil {
 		return nil, nil
 	}
 	var row UserCenterRecord
-	if json.Unmarshal(envelope.Report, &row) != nil {
-		return nil, fmt.Errorf("invalid original settlement history")
+	legacy := len(envelope.Metadata) == 0
+	if legacy {
+		if len(envelope.Legacy) == 0 {
+			return nil, nil
+		}
+		if json.Unmarshal(envelope.Legacy, &row) != nil {
+			return nil, fmt.Errorf("invalid legacy settlement history")
+		}
+	} else {
+		if json.Unmarshal(envelope.Metadata, &row) != nil {
+			return nil, fmt.Errorf("invalid personal settlement metadata")
+		}
+		if !roomInstancePattern.MatchString(row.RoomInstanceID) || row.InningID != row.RoomInstanceID+":"+fmt.Sprint(row.Inning) {
+			return nil, fmt.Errorf("invalid personal settlement room identity")
+		}
+		row.UserID = financial.UserId
+		row.AgentID = financial.AgentId
+		row.Currency = financial.Currency
+		row.FinancialGameID = financial.GameId
+		row.FinancialRoundID = financial.SettlementRoundKey()
 	}
-	if row.UserID != financial.UserId || row.AgentID != financial.AgentId || row.Currency != financial.Currency || row.RoomType == 101 || row.RoomType <= 0 || row.RoomID <= 0 || row.Inning <= 0 || row.ID == "" || row.EndedAt <= 0 {
+	if row.UserID != financial.UserId || row.AgentID != financial.AgentId || row.Currency != financial.Currency || row.RoomType == 101 || row.RoomType <= 0 || row.RoomID <= 0 || row.Inning <= 0 || row.ID == "" || row.EndedAt <= 0 || row.RoomInstanceID != "" && !roomInstancePattern.MatchString(row.RoomInstanceID) || row.RoomInstanceID != "" && row.InningID != row.RoomInstanceID+":"+fmt.Sprint(row.Inning) {
 		return nil, fmt.Errorf("original settlement history identity mismatch")
 	}
 	var detail map[string]json.RawMessage
-	if len(row.ID) > 256 || row.RoomID > cashMax || row.Inning > cashMax || row.EndedAt > cashMax || row.RoomType > 10000 || json.Unmarshal(row.Detail, &detail) != nil || detail == nil {
+	if len(row.ID) > 256 || row.RoomID > cashMax || row.Inning > cashMax || row.EndedAt > cashMax || row.RoomType > 10000 {
 		return nil, fmt.Errorf("invalid original settlement detail")
 	}
-	bet, err := centerMinor(decimal.NewFromFloat(financial.Bet))
-	if err != nil || bet < 0 {
-		return nil, fmt.Errorf("invalid financial history bet")
-	}
-	net, err := centerMinor(decimal.NewFromFloat(financial.Win).Sub(decimal.NewFromFloat(financial.Bet)))
-	if err != nil {
-		return nil, err
-	}
-	if row.EffectiveBet != bet || row.Net != net {
-		return nil, fmt.Errorf("original settlement history amounts mismatch")
+	if legacy && (json.Unmarshal(row.Detail, &detail) != nil || detail == nil) {
+		return nil, fmt.Errorf("invalid legacy settlement detail")
 	}
 	balance, err := centerMinor(decimal.NewFromFloat(financial.Balance))
 	if err != nil || balance < 0 {
 		return nil, fmt.Errorf("invalid confirmed settlement balance")
+	}
+	// The original financial document is authoritative for net profit. Older
+	// userCenter metadata did not include net, so fill it from win-bet without
+	// rejecting the record when a legacy display field disagrees.
+	if financialNet, netErr := centerMinor(decimal.NewFromFloat(financial.Win).Sub(decimal.NewFromFloat(financial.Bet))); netErr == nil {
+		row.Net = financialNet
 	}
 	row.Balance = &balance
 	row.FinancialRoundID = financial.SettlementRoundKey()
@@ -55,7 +74,7 @@ func settlementHistoryRecord(financial *entity.CacheRecordsReq) (*UserCenterReco
 
 func historyMatches(row UserCenterRecord, q UserCenterQuery) bool {
 	return row.UserID == q.UserID && row.AgentID == q.AgentID && row.Currency == q.Currency && row.EndedAt >= q.StartTime && row.EndedAt <= q.EndTime &&
-		(q.RoomType == 0 || row.RoomType == q.RoomType) && (q.RoomID == 0 || row.RoomID == q.RoomID) && (q.Inning == 0 || row.Inning == q.Inning) &&
+		(q.RoomType == 0 || row.RoomType == q.RoomType) && (q.RoomID == 0 || row.RoomID == q.RoomID) && (q.RoomInstanceID == "" || row.RoomInstanceID == q.RoomInstanceID) && (q.Inning == 0 || row.Inning == q.Inning) &&
 		(q.InningFrom == 0 || row.Inning >= q.InningFrom) && (q.InningTo == 0 || row.Inning <= q.InningTo) && (q.Kind != "battles" || row.PrivateRoom == q.PrivateRoom)
 }
 
@@ -80,19 +99,37 @@ func (es *ESDao) settlementHistory(ctx context.Context, q UserCenterQuery) ([]Us
 		if row == nil || !historyMatches(*row, q) || seen[row.ID] {
 			return false, nil
 		}
-		if q.Kind == "replay" {
-			var detail map[string]json.RawMessage
-			_ = json.Unmarshal(row.Detail, &detail)
-			if len(detail["replay"]) == 0 {
-				return false, nil
-			}
-		}
 		seen[row.ID] = true
 		rows = append(rows, *row)
 		return false, nil
 	})
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	rows, err = es.attachRoomHistory(ctx, q, rows)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if q.RoomID > 0 && q.RoomInstanceID == "" && (q.Kind == "round" || q.Kind == "room" || q.Kind == "replay") {
+		instances := map[string]bool{}
+		for _, row := range rows {
+			if row.RoomInstanceID != "" {
+				instances[row.RoomInstanceID] = true
+			} else {
+				createdAt := int64(0)
+				if row.Room != nil {
+					createdAt = gogameNumber(row.Room["createdAt"])
+				}
+				key := fmt.Sprintf("legacy:%d:%d", row.RoomID, createdAt)
+				if createdAt == 0 && q.Inning > 0 {
+					key += ":" + row.ID
+				}
+				instances[key] = true
+			}
+		}
+		if len(instances) > 1 {
+			return nil, 0, 0, status.Error(codes.FailedPrecondition, "room instance is ambiguous")
+		}
 	}
 	return pageSettlementHistory(rows, q)
 }
@@ -112,9 +149,13 @@ func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCe
 		}
 	}
 	if q.Kind == "battles" && tableCenterRoom(q.RoomType) {
-		groups := map[int64][]UserCenterRecord{}
+		groups := map[string][]UserCenterRecord{}
 		for _, row := range rows {
-			groups[row.RoomID] = append(groups[row.RoomID], row)
+			key := row.RoomInstanceID
+			if key == "" {
+				key = fmt.Sprintf("legacy:%d", row.RoomID)
+			}
+			groups[key] = append(groups[key], row)
 		}
 		rows = nil
 		for _, group := range groups {

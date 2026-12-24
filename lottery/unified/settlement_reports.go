@@ -1,12 +1,16 @@
 package unified
 
 import (
-	"app/entity"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
+
+	"app/config"
+	"app/entity"
+
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
-	"time"
 )
 
 // Backpressure applies only to a new round. Previously accepted rounds retain
@@ -93,12 +97,22 @@ func settlementReportBatch(round *financeRound) ([]*entity.CacheRecordsReq, erro
 				return nil, err
 			}
 		}
+		if err := projectGameSettlementAmounts(&row, round); err != nil {
+			return nil, err
+		}
 		if err := attachSmartTaskSettlementProof(round, &row); err != nil {
 			return nil, err
 		}
 		if number := gameSettlementRoundNumber(&row, round); number != "" {
 			row.FinancialRoundID = row.RoundID
 			row.RoundID = number
+		}
+		if round.Scratch == nil {
+			cleanLog, logErr := settlementLogWithoutDisplayReport(row.Log)
+			if logErr != nil {
+				return nil, logErr
+			}
+			row.Log = cleanLog
 		}
 		reports = append(reports, &row)
 		seen[source.UserId] = true
@@ -107,6 +121,117 @@ func settlementReportBatch(round *financeRound) ([]*entity.CacheRecordsReq, erro
 		return nil, fmt.Errorf("final reports do not cover every confirmed account")
 	}
 	return reports, nil
+}
+
+var settlementReportReserveFactors = map[int]int64{
+	19: 1, 24: 1, 25: 1, 26: 1, 27: 1, 28: 1, 30: 1, 31: 1, 32: 1,
+	50: 1, 51: 1, 52: 10, 53: 1, 54: 1, 55: 1, 56: 1, 57: 1,
+	58: 1, 59: 1, 60: 1, 61: 1, 62: 1, 63: 1,
+}
+
+// Project the game's integer-cent report into existing currency fields. Check
+// each room type's confirmed reserve and payout relation before changing a copy.
+func projectGameSettlementAmounts(row *entity.CacheRecordsReq, round *financeRound) error {
+	var envelope struct {
+		CompletedDisplayReport struct {
+			AgentID      uint32 `json:"agentId"`
+			UserID       uint32 `json:"userId"`
+			Currency     string `json:"currency"`
+			RoomType     int    `json:"roomType"`
+			EffectiveBet *int64 `json:"effectiveBet"`
+			Net          *int64 `json:"net"`
+		} `json:"completedDisplayReport"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(row.Log))
+	decoder.UseNumber()
+	if err := decoder.Decode(&envelope); err != nil {
+		return nil
+	}
+	report := envelope.CompletedDisplayReport
+	if report.EffectiveBet == nil && report.Net == nil {
+		return nil
+	}
+	if report.EffectiveBet == nil || report.Net == nil || report.AgentID != row.AgentId ||
+		report.UserID != row.UserId || report.Currency != row.Currency {
+		return fmt.Errorf("invalid game settlement amount report")
+	}
+	reserveFactor, supported := settlementReportReserveFactors[report.RoomType]
+	if !supported {
+		return fmt.Errorf("unsupported settlement report room type %d", report.RoomType)
+	}
+	if config.CfgIns == nil {
+		return fmt.Errorf("settlement currency configuration unavailable")
+	}
+	exchange, ok := config.CfgIns.GetExchange(row.Currency)
+	if !ok || !exchange.IsPositive() {
+		return fmt.Errorf("settlement exchange rate unavailable for %s", row.Currency)
+	}
+	bet := decimalFromCent(*report.EffectiveBet)
+	net := decimalFromCent(*report.Net)
+	if bet.IsNegative() {
+		return fmt.Errorf("negative game settlement bet")
+	}
+	reservedBet := bet.Mul(decimal.NewFromInt(reserveFactor))
+	if !decimal.NewFromFloat(row.Bet).Equal(reservedBet) {
+		return fmt.Errorf("game settlement bet does not match accepted reserve for room type %d", report.RoomType)
+	}
+	if !decimal.NewFromFloat(row.Win).Equal(reservedBet.Add(net)) {
+		return fmt.Errorf("game settlement net does not match confirmed payout for room type %d", report.RoomType)
+	}
+	revenue := decimal.Zero
+	if report.RoomType != 24 && report.RoomType != 26 && report.RoomType != 27 &&
+		report.RoomType != 28 && report.RoomType != 30 {
+		if pool := config.CfgIns.GetPoolItem(int64(row.AgentId), round.Symbol, round.Level); pool != nil {
+			revenue = bet.Mul(pool.Revenue).Truncate(4)
+		}
+	}
+	chips := bet.Add(net)
+	if chips.LessThan(bet) {
+		chips = bet
+	}
+	payout := bet.Add(net)
+	row.Bet = bet.Truncate(4).InexactFloat64()
+	row.ExBet = bet.Mul(exchange).Truncate(4).InexactFloat64()
+	row.BaseBet = row.Bet
+	row.Win = payout.Truncate(4).InexactFloat64()
+	row.ExWin = payout.Mul(exchange).Truncate(4).InexactFloat64()
+	row.Revenue = revenue.InexactFloat64()
+	row.ExRevenue = revenue.Mul(exchange).Truncate(4).InexactFloat64()
+	row.Chips = chips.Mul(exchange).Truncate(4).InexactFloat64()
+	return nil
+}
+
+func settlementLogWithoutDisplayReport(raw string) (string, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+		return raw, nil
+	}
+	if envelope == nil {
+		return raw, nil
+	}
+	if display, ok := envelope["completedDisplayReport"]; ok {
+		var report map[string]json.RawMessage
+		if err := json.Unmarshal(display, &report); err != nil {
+			return "", fmt.Errorf("invalid personal settlement metadata")
+		}
+		metadata := map[string]json.RawMessage{}
+		for _, key := range []string{"id", "gameId", "roomType", "roomId", "roomInstanceId", "inningId", "inning", "endedAt", "playMode", "privateRoom", "effectiveBet", "net", "name", "takeIn", "detail"} {
+			if value, exists := report[key]; exists {
+				metadata[key] = value
+			}
+		}
+		encoded, err := json.Marshal(metadata)
+		if err != nil {
+			return "", fmt.Errorf("encode personal settlement metadata")
+		}
+		envelope["userCenter"] = encoded
+	}
+	delete(envelope, "completedDisplayReport")
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return "", fmt.Errorf("encode personal settlement log")
+	}
+	return string(encoded), nil
 }
 
 // Use the same room and inning identity as the completed game replay.
@@ -229,10 +354,6 @@ func (d *LotteryService) projectSettlementOutputs(limit int, storeBills func([]*
 			if err = storeReports(reports[start:end]); err != nil {
 				reportFailed = true
 				zap.L().Error("ES final record write failed; no retry", zap.String("roundId", id), zap.Int("count", end-start), zap.Error(err))
-			}
-			if err = d.es.BulkSettledDisplayReports(reports[start:end]); err != nil {
-				reportFailed = true
-				zap.L().Error("ES display write failed; no retry", zap.String("roundId", id), zap.Error(err))
 			}
 		}
 		d.roundLock.Lock()

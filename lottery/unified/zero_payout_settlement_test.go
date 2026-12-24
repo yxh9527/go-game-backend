@@ -148,6 +148,43 @@ func TestZeroPayoutSettlementWithoutReservation(t *testing.T) {
 	}
 }
 
+func TestEmptyMahjongOfferVoidDoesNotCreatePlayerSettlementReport(t *testing.T) {
+	svc, _, client, _ := newZeroPayoutFixture(t)
+	seedZeroPayoutPlayer(t, client, 42)
+	round := seedZeroPayoutBettingRound(svc, "mahjong-hu-offer-void")
+	round.Bets["b1"].Amount = "0.00"
+	round.Bets["b1"].AmountCNY = "0"
+	digest := svc.roundBetDigest(round)
+	if err := svc.saveRoundLocked(round); err != nil {
+		t.Fatal(err)
+	}
+
+	pre, err := svc.PrePay(context.Background(), &services.PrePayRequest{
+		RequestId: "mahjong-hu-offer", RoundId: round.RoundID, Agent: 7, GameId: 91002, Level: 1,
+		BetDigest: digest, OutcomeHash: "hu-offer", TimeoutSeconds: 15,
+		Items: []*services.PrePayItem{{UserId: 42, CurrencyType: "CNY", Payout: "100.00"}},
+	})
+	if err != nil || !pre.Success || pre.ReservationId == "" {
+		t.Fatalf("reserve HU offer liability: %+v err=%v", pre, err)
+	}
+
+	response, err := svc.Settlement(context.Background(), &services.SettlementRequest{
+		RoundId: round.RoundID, SettlementId: "mahjong-hu-offer-release", GameId: 91002, Agent: 7, Level: 1,
+		Mode: financeModeVoidRefund, BetDigest: digest, OutcomeHash: "hu-offer",
+		ReservationId: pre.ReservationId,
+		Items: []*services.SettlementItem{{
+			UserId: 42, CurrencyType: "CNY", BetAmount: "0.00", Payout: "0.00", Profit: "0.00", Pump: "0.00",
+			Record: `{"kind":"mahjong-hu-offer"}`,
+		}},
+	})
+	if err != nil || response.Code != services.ErrorCode_OK || response.State != string(financeStateVoided) {
+		t.Fatalf("release HU offer liability: %+v err=%v", response, err)
+	}
+	if got := svc.rounds[round.RoundID]; got.Settlement == nil || len(got.Settlement.Reports) != 0 {
+		t.Fatalf("internal zero-value reservation release created a player report: %+v", got.Settlement)
+	}
+}
+
 func TestZeroPayoutSettlementWithMismatchedActiveReservationDefersExpire(t *testing.T) {
 	svc, rd, client, mr := newZeroPayoutFixture(t)
 	seedZeroPayoutPlayer(t, client, 42)

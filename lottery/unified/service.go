@@ -2708,6 +2708,12 @@ func (d *LotteryService) Settlement(_ context.Context, req *services.SettlementR
 		}
 		if !d.testSkipPoolSideEffects {
 			for _, item := range itemRuntimes {
+				// Mahjong HU-offer child rounds only reserve and release pool
+				// liability. Their zero-bet VOID_REFUND is not a player wager.
+				if mode == financeModeVoidRefund && item.betAmount.IsZero() &&
+					item.payout.IsZero() && item.profit.IsZero() && item.pump.IsZero() {
+					continue
+				}
 				report := ConvertRecord(req.Agent, item.userID, req.Level, req.RoundId, item.currencyType, runtime.Symbol, "", item.record, decimal.Zero, runtime.WebID, true, item.betAmount.InexactFloat64(), item.payout.InexactFloat64(), item.pump.InexactFloat64())
 				if round.Scratch != nil {
 					report.Init = item.record

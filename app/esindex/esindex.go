@@ -96,6 +96,7 @@ func ParsePath(key string) (section string, rest []string) {
 const (
 	SuffixSettlement         = "gp_settlement"       // 注单
 	SuffixFlowingWater       = "gp_flowing_water"    // 账变流水
+	SuffixGogameRoomRecords  = "gogame_room_records" // 普通桌逐手共享详情
 	SuffixPoolRecordLog      = "pool_record_log"     // 水池日志
 	SuffixDataAnalysis       = "data_analysis"       // 日分析
 	SuffixDataAnalysisRange  = "data_analysis_range" // 区间分析
@@ -112,6 +113,7 @@ const (
 
 func Settlement() string         { return Name(SuffixSettlement) }
 func FlowingWater() string       { return Name(SuffixFlowingWater) }
+func GogameRoomRecords() string  { return Name(SuffixGogameRoomRecords) }
 func PoolRecordLog() string      { return Name(SuffixPoolRecordLog) }
 func DataAnalysis() string       { return Name(SuffixDataAnalysis) }
 func DataAnalysisRange() string  { return Name(SuffixDataAnalysisRange) }

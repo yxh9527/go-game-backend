@@ -12,7 +12,7 @@ import (
 )
 
 func validateCenterReportBatch(records []UserCenterRecord, index string) error {
-	if index != centerIndex() && index != esindex.Name("gogame_replays") {
+	if index != esindex.Name("gogame_replays") {
 		return status.Error(codes.InvalidArgument, "invalid report destination")
 	}
 	if len(records) < 1 || len(records) > 100 {
@@ -20,7 +20,7 @@ func validateCenterReportBatch(records []UserCenterRecord, index string) error {
 	}
 	now := time.Now().UnixMilli()
 	for _, r := range records {
-		if !cashID.MatchString(r.ID) || r.UserID == 0 || r.AgentID == 0 || !cashCurrency.MatchString(r.Currency) || r.RoomType <= 0 || r.RoomID <= 0 || r.RoomID > cashMax || r.Inning <= 0 || r.Inning > cashMax || r.EndedAt < now-31*86400000 || r.EndedAt > now+300000 || r.EffectiveBet < 0 || r.EffectiveBet > cashMax || math.Abs(float64(r.Net)) > float64(cashMax) || r.Balance != nil && (*r.Balance < 0 || *r.Balance > cashMax) || len(r.Detail) > 256000 || !json.Valid(r.Detail) || len(r.Players) > 0 && !json.Valid(r.Players) {
+		if !cashID.MatchString(r.ID) || r.UserID == 0 || r.AgentID == 0 || !cashCurrency.MatchString(r.Currency) || r.RoomType <= 0 || r.RoomID <= 0 || r.RoomID > cashMax || r.Inning <= 0 || r.Inning > cashMax || r.EndedAt < now-30*86400000 || r.EndedAt > now+300000 || r.EffectiveBet < 0 || r.EffectiveBet > cashMax || math.Abs(float64(r.Net)) > float64(cashMax) || r.Balance != nil && (*r.Balance < 0 || *r.Balance > cashMax) || len(r.Detail) > 256000 || !json.Valid(r.Detail) || len(r.Players) > 0 && !json.Valid(r.Players) {
 			return status.Error(codes.InvalidArgument, "invalid settled report")
 		}
 		if index == esindex.Name("gogame_replays") && r.RoomType != 19 && r.RoomType != 101 {

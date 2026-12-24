@@ -31,6 +31,7 @@ func paidScratchReport(roomType int) *financeRound {
 }
 
 func TestPaidTicketDisplayIsDerivedFromOriginalTicketAndOriginalClaimTime(t *testing.T) {
+	configureSettlementReportProjection(t)
 	for _, roomType := range []int{61, 63} {
 		round := paidScratchReport(roomType)
 		original := round.Settlement.Reports[0].Log
@@ -92,6 +93,7 @@ func TestUnclaimedRefundedOrInconsistentTicketsCannotMasqueradeAsCompletedDispla
 }
 
 func TestNewServiceIndexesPaidTicketWithoutGameResponseOrSecondClaim(t *testing.T) {
+	configureSettlementReportProjection(t)
 	indices := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scanner := bufio.NewScanner(r.Body)
@@ -129,7 +131,7 @@ func TestNewServiceIndexesPaidTicketWithoutGameResponseOrSecondClaim(t *testing.
 	if _, err = service.projectSettlementReports(1); err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(indices) != "[go_gp_settlement go_gogame_records]" {
+	if fmt.Sprint(indices) != "[go_gp_settlement]" {
 		t.Fatal(indices)
 	}
 	if !restored.Settlement.ReportsIndexed || restored.Scratch.Claimed {

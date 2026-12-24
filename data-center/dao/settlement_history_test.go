@@ -24,17 +24,70 @@ func TestCashHistoryUsesOriginalLogAndRejectsAlteredOwnershipAmountsOrInit(t *te
 	if err != nil || row == nil || row.Net != 50 || row.Balance == nil || *row.Balance != 1050 {
 		t.Fatal(row, err)
 	}
-	for _, change := range []func(*entity.CacheRecordsReq){func(r *entity.CacheRecordsReq) { r.AgentId++ }, func(r *entity.CacheRecordsReq) { r.UserId++ }, func(r *entity.CacheRecordsReq) { r.Currency = "USD" }, func(r *entity.CacheRecordsReq) { r.Win = 9 }} {
+	for _, change := range []func(*entity.CacheRecordsReq){func(r *entity.CacheRecordsReq) { r.AgentId++ }, func(r *entity.CacheRecordsReq) { r.UserId++ }, func(r *entity.CacheRecordsReq) { r.Currency = "USD" }} {
 		copy := source
 		change(&copy)
 		if _, err := settlementHistoryRecord(&copy); err == nil {
 			t.Fatal("modified financial history accepted", copy)
 		}
 	}
+	amounts := source
+	amounts.Win = 9
+	if row, err := settlementHistoryRecord(&amounts); err != nil || row == nil {
+		t.Fatal("amount-only mismatch rejected during history query", row, err)
+	}
 	source.Init = source.Log
 	source.Log = "{}"
 	if row, err := settlementHistoryRecord(&source); err != nil || row != nil {
 		t.Fatal("init used as substitute for missing original log", row, err)
+	}
+}
+
+func TestCashHistoryReadsPersonalBetDetailsFromUserCenterMetadata(t *testing.T) {
+	instance := "42e215ef-0b78-4a36-9cdf-0f23b1427c86"
+	report := UserCenterRecord{
+		ID:             "7:hundred-holdem:" + instance + ":1:42",
+		UserID:         42,
+		AgentID:        7,
+		Currency:       "CNY",
+		GameID:         "hundred-holdem",
+		RoomType:       50,
+		RoomID:         700000,
+		RoomInstanceID: instance,
+		InningID:       instance + ":1",
+		Inning:         1,
+		EndedAt:        time.Now().UnixMilli(),
+		EffectiveBet:   500,
+		Net:            200,
+		Detail:         json.RawMessage(`{"betDetailTableMap":{"2":{"areaId":2,"betScore":500,"realScore":700,"score":1200,"odds":2}}}`),
+	}
+	log, err := json.Marshal(map[string]any{"userCenter": report})
+	if err != nil {
+		t.Fatal(err)
+	}
+	financial := entity.CacheRecordsReq{
+		UserId:     42,
+		AgentId:    7,
+		Currency:   "CNY",
+		GameId:     91050,
+		RoundID:    instance + ":1",
+		Complete:   true,
+		Bet:        5,
+		Win:        7,
+		Balance:    10.5,
+		Log:        string(log),
+		PlayedDate: report.EndedAt,
+	}
+	row, err := settlementHistoryRecord(&financial)
+	if err != nil || row == nil {
+		t.Fatal(row, err)
+	}
+	var detail map[string]map[string]map[string]int64
+	if err := json.Unmarshal(row.Detail, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail["betDetailTableMap"]["2"]["betScore"] != 500 {
+		t.Fatal(string(row.Detail))
 	}
 }
 

@@ -13,26 +13,28 @@ import (
 	"google.golang.org/grpc/status"
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
 type UserCenterQuery struct {
-	UserID      uint32 `json:"userId"`
-	AgentID     uint32 `json:"agentId"`
-	Currency    string `json:"currency"`
-	Kind        string `json:"kind"`
-	Page        int    `json:"page"`
-	Size        int    `json:"size"`
-	StartTime   int64  `json:"startTime"`
-	EndTime     int64  `json:"endTime"`
-	RoomType    int    `json:"roomType"`
-	RoomID      int64  `json:"roomId"`
-	Inning      int64  `json:"inning"`
-	InningFrom  int64  `json:"inningFrom"`
-	InningTo    int64  `json:"inningTo"`
-	SortDesc    bool   `json:"sortDesc"`
-	PrivateRoom bool   `json:"privateRoom"`
-	AllInnings  bool   `json:"allInnings,omitempty"`
+	UserID         uint32 `json:"userId"`
+	AgentID        uint32 `json:"agentId"`
+	Currency       string `json:"currency"`
+	Kind           string `json:"kind"`
+	Page           int    `json:"page"`
+	Size           int    `json:"size"`
+	StartTime      int64  `json:"startTime"`
+	EndTime        int64  `json:"endTime"`
+	RoomType       int    `json:"roomType"`
+	RoomID         int64  `json:"roomId"`
+	RoomInstanceID string `json:"roomInstanceId"`
+	Inning         int64  `json:"inning"`
+	InningFrom     int64  `json:"inningFrom"`
+	InningTo       int64  `json:"inningTo"`
+	SortDesc       bool   `json:"sortDesc"`
+	PrivateRoom    bool   `json:"privateRoom"`
+	AllInnings     bool   `json:"allInnings,omitempty"`
 }
 type UserCenterRecord struct {
 	FinancialRoundID string          `json:"-"`
@@ -45,6 +47,8 @@ type UserCenterRecord struct {
 	GameID           string          `json:"gameId"`
 	RoomType         int             `json:"roomType"`
 	RoomID           int64           `json:"roomId"`
+	RoomInstanceID   string          `json:"roomInstanceId"`
+	InningID         string          `json:"inningId"`
 	Inning           int64           `json:"inning"`
 	EndedAt          int64           `json:"endedAt"`
 	PlayMode         int             `json:"playMode"`
@@ -60,7 +64,6 @@ type UserCenterRecord struct {
 	Aggregate        map[string]any  `json:"aggregate,omitempty"`
 }
 
-func centerIndex() string { return esindex.Name("gogame_records") }
 func validateCenterQuery(q UserCenterQuery) error {
 	if q.AllInnings && (q.Kind != "replay" || q.RoomID <= 0 || q.Page != 1 || (q.RoomType != 0 && q.RoomType != 19 && q.RoomType != 101)) {
 		return status.Error(codes.InvalidArgument, "invalid full replay scope")
@@ -68,7 +71,7 @@ func validateCenterQuery(q UserCenterQuery) error {
 	if q.InningFrom < 0 || q.InningTo < 0 || q.InningFrom > cashMax || q.InningTo > cashMax || q.InningFrom > 0 && q.InningTo > 0 && q.InningFrom > q.InningTo {
 		return status.Error(codes.InvalidArgument, "invalid replay range")
 	}
-	if q.UserID == 0 || !cashCurrency.MatchString(q.Currency) || q.Page < 1 || q.Page > 1000 || q.Size < 1 || q.Size > 100 || (q.Page-1)*q.Size >= 10000 || q.StartTime <= 0 || q.EndTime < q.StartTime || q.EndTime-q.StartTime > 31*86400000 || q.RoomType < 0 || q.RoomType > 10000 || q.RoomID < 0 || q.RoomID > cashMax || q.Inning < 0 || q.Inning > cashMax {
+	if q.UserID == 0 || !cashCurrency.MatchString(q.Currency) || q.Page < 1 || q.Page > 1000 || q.Size < 1 || q.Size > 100 || (q.Page-1)*q.Size >= 10000 || q.StartTime <= 0 || q.EndTime < q.StartTime || q.EndTime-q.StartTime > 30*86400000 || q.RoomType < 0 || q.RoomType > 10000 || q.RoomID < 0 || q.RoomID > cashMax || q.Inning < 0 || q.Inning > cashMax || q.RoomInstanceID != "" && !roomInstancePattern.MatchString(q.RoomInstanceID) {
 		return status.Error(codes.InvalidArgument, "invalid user-center query")
 	}
 	switch q.Kind {
@@ -112,6 +115,9 @@ func centerFilter(q UserCenterQuery) *elastic.BoolQuery {
 	}
 	if q.RoomID > 0 {
 		filters = append(filters, elastic.NewTermQuery("roomId", q.RoomID))
+	}
+	if q.RoomInstanceID != "" {
+		filters = append(filters, elastic.NewTermQuery("roomInstanceId.keyword", q.RoomInstanceID))
 	}
 	if q.Inning > 0 {
 		filters = append(filters, elastic.NewTermQuery("inning", q.Inning))
@@ -306,6 +312,7 @@ func (dd *DBDao) centerMoneyLogs(ctx context.Context, es *ESDao, q UserCenterQue
 	return logs[from:end], count, nil
 }
 func (dd *DBDao) UserCenter(ctx context.Context, es *ESDao, q UserCenterQuery) (any, error) {
+	q.RoomInstanceID = strings.ToLower(strings.TrimSpace(q.RoomInstanceID))
 	if err := validateCenterQuery(q); err != nil {
 		return nil, err
 	}
@@ -326,7 +333,7 @@ func (dd *DBDao) UserCenter(ctx context.Context, es *ESDao, q UserCenterQuery) (
 	return map[string]any{"records": records, "total": total, "totalScore": net, "paged": true}, err
 }
 func (dd *DBDao) WriteUserCenter(ctx context.Context, es *ESDao, records []UserCenterRecord) (any, error) {
-	return dd.storeCenterReports(ctx, es, records, centerIndex())
+	return nil, status.Error(codes.Unimplemented, "cash history is stored in gp_settlement")
 }
 func (dd *DBDao) WriteHoldemReplays(ctx context.Context, es *ESDao, records []UserCenterRecord) (any, error) {
 	for _, r := range records {
@@ -343,7 +350,7 @@ func (dd *DBDao) writeCenterRecords(ctx context.Context, es *ESDao, records []Us
 	verified := map[string]bool{}
 	now := time.Now().UnixMilli()
 	for _, r := range records {
-		if !cashID.MatchString(r.ID) || r.RoomType <= 0 || r.RoomID <= 0 || r.RoomID > cashMax || r.Inning <= 0 || r.Inning > cashMax || r.EndedAt < now-31*86400000 || r.EndedAt > now+300000 || r.EffectiveBet < 0 || r.EffectiveBet > cashMax || math.Abs(float64(r.Net)) > float64(cashMax) || r.Balance != nil && (*r.Balance < 0 || *r.Balance > cashMax) || len(r.Detail) > 256000 {
+		if !cashID.MatchString(r.ID) || r.RoomType <= 0 || r.RoomID <= 0 || r.RoomID > cashMax || r.Inning <= 0 || r.Inning > cashMax || r.EndedAt < now-30*86400000 || r.EndedAt > now+300000 || r.EffectiveBet < 0 || r.EffectiveBet > cashMax || math.Abs(float64(r.Net)) > float64(cashMax) || r.Balance != nil && (*r.Balance < 0 || *r.Balance > cashMax) || len(r.Detail) > 256000 {
 			return nil, status.Error(codes.InvalidArgument, "invalid user-center record")
 		}
 		key := fmt.Sprintf("%d:%d:%s", r.AgentID, r.UserID, r.Currency)
