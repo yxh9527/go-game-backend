@@ -58,18 +58,12 @@ export const settlementReport = (row) => {
   return log && (log.userCenter || log.completedDisplayReport);
 };
 
+// Keep public IDs as strings. The API also supplies the financial ID for bill links.
 export const settlementRoundNumber = (row) => {
+  const id = String(row.roundID || row.roundId || row.officeNumber || "");
+  if (id) return id;
   const report = settlementReport(row);
-  if (report) {
-    const ticket = report.detail && report.detail.serialFull;
-    if ((report.roomType === 61 || report.roomType === 63) && ticket) return String(ticket);
-    if (Number.isSafeInteger(report.roomId) && report.roomId > 0 &&
-        Number.isSafeInteger(report.inning) && report.inning > 0) {
-      return String(report.roomId) + report.inning;
-    }
-  }
-  if (row.financialRoundID && row.roundID) return row.roundID;
-  return row.roundID || row.roundId || row.officeNumber || "";
+  return String((report && report.detail && (report.detail.publicRoundId || report.detail.serialFull)) || "");
 };
 
 const normalizeOssBaseUrl = (url) => {

@@ -5,7 +5,9 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/olivere/elastic/v7"
+	"github.com/redis/go-redis/v9"
 	"lottery/dao"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +43,19 @@ func TestPaidTicketDisplayIsDerivedFromOriginalTicketAndOriginalClaimTime(t *tes
 		reports, err := settlementReportBatch(round)
 		if err != nil || len(reports) != 1 {
 			t.Fatal(reports, err)
+		}
+		reports, err = entity.PublicRoundRows(reports, func(_ string, keys []string) ([]string, error) {
+			if len(keys) != 2 || keys[1] != entity.PublicRoundNamespace+"ticket:7:"+round.Scratch.Serial {
+				t.Fatalf("wrong ticket identity: %v", keys)
+			}
+			return []string{"7"}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("%d7", round.Scratch.RoomID)
+		if reports[0].RoundID != want || reports[0].FinancialRoundID != round.RoundID {
+			t.Fatalf("wrong ticket number %q", reports[0].RoundID)
 		}
 		var envelope map[string]any
 		if json.Unmarshal([]byte(reports[0].Log), &envelope) != nil {
@@ -94,6 +109,12 @@ func TestUnclaimedRefundedOrInconsistentTicketsCannotMasqueradeAsCompletedDispla
 
 func TestNewServiceIndexesPaidTicketWithoutGameResponseOrSecondClaim(t *testing.T) {
 	configureSettlementReportProjection(t)
+	mr := miniredis.RunT(t)
+	rds := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rds.Close()
+	defer dao.SetRedisDaoForTest(dao.RedisIns())
+	dao.SetRedisDaoForTest(dao.NewRedisDaoWithClient(rds))
+	round := paidScratchReport(61)
 	indices := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scanner := bufio.NewScanner(r.Body)
@@ -104,7 +125,11 @@ func TestNewServiceIndexesPaidTicketWithoutGameResponseOrSecondClaim(t *testing.
 			for _, operation := range head {
 				indices = append(indices, operation["_index"].(string))
 			}
-			scanner.Scan()
+			var row entity.CacheRecordsReq
+			if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &row) != nil ||
+				row.RoundID != fmt.Sprintf("%d1", round.Scratch.RoomID) || row.FinancialRoundID != round.RoundID {
+				t.Errorf("incorrect ticket projection: %s %s", row.RoundID, row.FinancialRoundID)
+			}
 			count++
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -123,7 +148,6 @@ func TestNewServiceIndexesPaidTicketWithoutGameResponseOrSecondClaim(t *testing.
 		t.Fatal(err)
 	}
 	defer client.Stop()
-	round := paidScratchReport(61)
 	raw, _ := json.Marshal(round)
 	var restored financeRound
 	_ = json.Unmarshal(raw, &restored)

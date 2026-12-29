@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"micro_service/services"
-	"strconv"
 	"time"
 
 	"github.com/olivere/elastic/v7"
+	"go.uber.org/zap"
 )
 
 type ESDao struct {
@@ -26,12 +26,27 @@ func (esDao *ESDao) BulkRecordsSave(data []*entity.CacheRecordsReq) error {
 	if len(data) == 0 {
 		return nil
 	}
+	rows, err := entity.PublicRoundRows(data, func(script string, keys []string) ([]string, error) {
+		rds := RedisIns()
+		if rds == nil || rds.Client == nil {
+			return nil, fmt.Errorf("round counter Redis unavailable")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return rds.Client.Eval(ctx, script, keys).StringSlice()
+	})
+	if err != nil {
+		// Never lose a confirmed settlement just because numbering is unavailable.
+		zap.L().Error("public round unavailable, retaining original IDs", zap.Error(err))
+		rows = data
+	}
 	bulk := esDao.es.Bulk()
-	for _, req := range data {
+	for i, req := range rows {
 		if req == nil || req.RoundID == "" {
 			return fmt.Errorf("record identity missing")
 		}
 		req.Hash = fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d|%d|%s", req.AgentId, req.UserId, req.SettlementRoundKey()))))
+		data[i].Hash = req.Hash
 		bulk.Add(elastic.NewBulkIndexRequest().Index(esindex.Settlement()).Id(req.Hash).Doc(req))
 	}
 	return saveCheckedBulk(bulk, len(data))
@@ -114,10 +129,17 @@ func (esDao *ESDao) GetRecords(userId int64, symbol, hash, currency string) []*s
 	return records
 }
 
+// Public IDs may exceed int64 and ticket IDs may contain letters and hyphens.
+func settlementRoundIDQuery(id string) elastic.Query {
+	return elastic.NewBoolQuery().Should(
+		elastic.NewTermQuery("roundID", id), elastic.NewTermQuery("roundID.keyword", id),
+		elastic.NewTermQuery("financialRoundID", id), elastic.NewTermQuery("financialRoundID.keyword", id),
+	).MinimumNumberShouldMatch(1)
+}
+
 func (esDao *ESDao) GetRecordsByRoundId(roundId string) []*services.RecordItem {
 	querys := make([]elastic.Query, 0)
-	rid, _ := strconv.ParseInt(roundId, 10, 64)
-	querys = append(querys, elastic.NewTermQuery("roundID", rid))
+	querys = append(querys, settlementRoundIDQuery(roundId))
 	// querys = append(querys, elastic.NewTermQuery("symbol", symbol))
 	sorce := []string{"currency", "currencySymbol", "symbol", "log"}
 	includeFields := elastic.NewFetchSourceContext(true).Include(sorce...)
@@ -140,8 +162,7 @@ func (esDao *ESDao) GetRecordsByRoundId(roundId string) []*services.RecordItem {
 
 func (esDao *ESDao) GetRecordsReplayDataByRoundId(roundId string) []*services.RecordItem {
 	querys := make([]elastic.Query, 0)
-	rid, _ := strconv.ParseInt(roundId, 10, 64)
-	querys = append(querys, elastic.NewTermQuery("roundID", rid))
+	querys = append(querys, settlementRoundIDQuery(roundId))
 	boolQuery := elastic.NewBoolQuery().Must(querys...)
 	resp, err := esDao.es.Search().Index(esindex.Settlement()).
 		Query(boolQuery).

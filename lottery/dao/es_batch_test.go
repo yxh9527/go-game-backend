@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/olivere/elastic/v7"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestBulkRetryWithStableRecordAndBillIDs(t *testing.T) {
@@ -129,5 +131,69 @@ func TestBulkRejectsHTTP200WithFailedOrMissingItems(t *testing.T) {
 				t.Fatal("missing bill identity accepted")
 			}
 		})
+	}
+}
+
+func TestPublicRoundRedisRolloverAndConcurrentRetries(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer client.Close()
+	const prefix = entity.PublicRoundNamespace
+	ctx := context.Background()
+	eval := func(script string, keys []string) ([]string, error) {
+		return client.Eval(ctx, script, keys).StringSlice()
+	}
+	batch := []*entity.CacheRecordsReq{
+		{PublicRoundPrefix: 700000, PublicRoundKey: "hand:id:1", RoundID: "gg-one", UserId: 1},
+		{PublicRoundPrefix: 700000, PublicRoundKey: "hand:id:1", RoundID: "gg-one", UserId: 2},
+		{PublicRoundPrefix: 6100, PublicRoundKey: "ticket:1:ticket-123", RoundID: "ggl-ticket"},
+		{GameId: 48, AgentId: 1, RoundID: "000012345678901234567890"},
+	}
+	if err := mr.Set(prefix+"counter", "99999998"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		rows, err := entity.PublicRoundRows(batch, eval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j, want := range []string{"70000099999999", "70000099999999", "61000", "481"} {
+			if rows[j].RoundID != want || rows[j].FinancialRoundID != batch[j].RoundID || batch[j].FinancialRoundID != "" {
+				t.Fatalf("unexpected round %d: %+v", j, rows[j])
+			}
+		}
+	}
+	type result struct {
+		id  string
+		err error
+	}
+	results := make(chan result, 48)
+	for i := 0; i < cap(results); i++ {
+		go func(i int) {
+			// Two writers for each of 24 distinct hands.
+			key := fmt.Sprintf("hand:id:%d", i%24+2)
+			values, err := eval(entity.PublicRoundScript, []string{prefix + "counter", prefix + key})
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			results <- result{id: values[0]}
+		}(i)
+	}
+	counts := map[string]int{}
+	for i := 0; i < cap(results); i++ {
+		got := <-results
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		counts[got.id]++
+	}
+	for n := 2; n <= 25; n++ {
+		if counts[fmt.Sprint(n)] != 2 {
+			t.Fatal(counts)
+		}
+	}
+	if value, _ := mr.Get(prefix + "counter"); value != "25" || mr.TTL(prefix+"counter") != 0 || mr.TTL(prefix+"hand:id:1") != 24*time.Hour {
+		t.Fatal("wrong counter or expiry", value)
 	}
 }

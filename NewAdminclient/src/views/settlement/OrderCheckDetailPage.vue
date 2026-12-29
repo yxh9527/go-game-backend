@@ -80,7 +80,7 @@ export default {
         { title: "游戏ID", key: "gameId", width: 100, align: "center" },
         { title: "游戏名称", key: "gameName", minWidth: 160, align: "center" },
         { title: "玩家ID", key: "userId", minWidth: 120, align: "center" },
-        { title: "局号", key: "gameRoundNumber", minWidth: 180, align: "center" },
+        { title: "局号", key: "gameRoundNumber", minWidth: 320, align: "center" },
         {
           title: "对局时间",
           key: "playedDate",

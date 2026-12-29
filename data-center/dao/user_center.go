@@ -37,6 +37,7 @@ type UserCenterQuery struct {
 	AllInnings     bool   `json:"allInnings,omitempty"`
 }
 type UserCenterRecord struct {
+	PublicRoundID    string          `json:"publicRoundId,omitempty"`
 	FinancialRoundID string          `json:"-"`
 	FinancialGameID  uint32          `json:"-"`
 	SmartTask        map[string]any  `json:"smartTask,omitempty"`

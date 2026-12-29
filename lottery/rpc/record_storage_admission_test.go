@@ -69,3 +69,18 @@ func TestReportReadinessDependsOnESAndBoundedQueuesWithoutMySQL(t *testing.T) {
 		t.Fatal("full bill queue ignored")
 	}
 }
+
+func TestElectronicRecordsKeepOriginalIDUntilBulkWrite(t *testing.T) {
+	service := &LotteryService{recordsCache: &RecordCacheMgr{lock: &sync.RWMutex{}, records: map[string]*RecordItem{}}}
+	input := &entity.CacheRecordsReq{AgentId: 7, UserId: 42, GameId: 48, PlayedDate: 1798453993987, RoundID: "00001234567890123456789"}
+	service.SaveRecord(input)
+	row := service.recordsCache.records[input.Hash].record
+	rows, err := entity.PublicRoundRows([]*entity.CacheRecordsReq{row}, func(string, []string) ([]string, error) { return []string{"2"}, nil })
+	if err != nil || rows[0].RoundID != "482" || rows[0].FinancialRoundID != input.RoundID || input.FinancialRoundID != "" || input.RoundID != "00001234567890123456789" {
+		t.Fatal("electronic public or financial identity changed", err)
+	}
+	service.SaveRecord(rows[0])
+	if len(service.recordsCache.records) != 1 {
+		t.Fatal("second projection changed the financial key")
+	}
+}

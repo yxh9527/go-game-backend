@@ -297,6 +297,9 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 		return nil, err
 	}
 	byID := map[string]RoomHandHistoryRecord{}
+	// Older shared records have no cumulative premium. Use the existing
+	// chronological scan, including hands the viewer sat out, once per hand.
+	pools := map[string]int64{}
 	if response != nil && response.Hits != nil {
 		for _, hit := range response.Hits.Hits {
 			var room RoomHandHistoryRecord
@@ -305,6 +308,24 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 			}
 			if room.AgentID != q.AgentID || room.InningID == "" || !roomInstancePattern.MatchString(room.RoomInstanceID) {
 				continue
+			}
+			if (q.Kind == "battles" || q.Kind == "room") && room.RoomType == 19 && room.Currency == q.Currency {
+				if _, seen := byID[room.InningID]; seen {
+					continue
+				}
+				if room.Room == nil {
+					room.Room = map[string]any{}
+				}
+				pool := gogameNumber(room.Room["totalInsurance"])
+				if room.Room["totalInsurance"] == nil {
+					var seats []holdemInsuranceSeat
+					if json.Unmarshal(room.Players, &seats) == nil {
+						paid, _ := holdemSeatTotals(seats, q.UserID)
+						pool = pools[room.RoomInstanceID] + paid
+					}
+				}
+				pools[room.RoomInstanceID] = pool
+				room.Room["totalInsurance"] = pool
 			}
 			byID[room.InningID] = room
 		}

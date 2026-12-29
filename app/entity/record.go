@@ -43,7 +43,10 @@ type CacheRecordsReq struct {
 	Complete       bool     `json:"complete"`
 	IsTourist      int32    `json:"isTourist"`
 
-	FinancialRoundID string `json:"financialRoundID,omitempty"`
+	// Only populated on the reporting copy. Never written into wallet snapshots.
+	PublicRoundPrefix int64  `json:"-"`
+	PublicRoundKey    string `json:"-"`
+	FinancialRoundID  string `json:"financialRoundID,omitempty"`
 }
 
 // SettlementRoundKey returns the original round identity for deduplication and accounting.

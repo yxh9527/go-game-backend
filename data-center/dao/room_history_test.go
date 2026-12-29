@@ -86,3 +86,57 @@ func TestRoomHistoryViewerGetsOwnCardsAndMaskedOpponentCards(t *testing.T) {
 		t.Fatal("nonparticipant was authorized", err)
 	}
 }
+
+func TestHoldemRoomInsuranceIncludesSatOutHandsButOnlyViewerProfit(t *testing.T) {
+	first := roomHistoryFixture()
+	first.Players = json.RawMessage(`[{"uid":42,"insuranceBet":18,"insuranceProfit":108},{"uid":13,"insuranceBet":27,"insuranceProfit":-27}]`)
+	satOut, last := first, first
+	satOut.Inning, satOut.InningID, satOut.EndedAt = 8, first.RoomInstanceID+":8", first.EndedAt+1
+	satOut.Players = json.RawMessage(`[{"uid":13,"insuranceBet":9,"insuranceProfit":-9}]`)
+	last.Inning, last.InningID, last.EndedAt = 9, first.RoomInstanceID+":9", first.EndedAt+2
+	last.Players = json.RawMessage(`[{"uid":42,"insuranceBet":0,"insuranceProfit":0}]`)
+	_, es, q := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		hits := []any{}
+		for _, room := range []RoomHandHistoryRecord{first, satOut, last} {
+			hits = append(hits, map[string]any{"_source": room})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+	})
+	var rows []UserCenterRecord
+	for _, hand := range []RoomHandHistoryRecord{first, last} {
+		rows = append(rows, UserCenterRecord{
+			RoomType: 19, AgentID: 7, UserID: 42, RoomID: hand.RoomID, RoomInstanceID: hand.RoomInstanceID,
+			InningID: hand.InningID, Inning: hand.Inning, EndedAt: hand.EndedAt, Currency: hand.Currency,
+		})
+	}
+	joined, err := es.attachRoomHistory(context.Background(), q, rows)
+	if err != nil || len(joined) != 2 {
+		t.Fatal(joined, err)
+	}
+	summary, total, _, err := pageSettlementHistory(joined, q)
+	if err != nil || total != 1 || len(summary) != 1 {
+		t.Fatal(summary, err)
+	}
+	values := summary[0].Aggregate
+	if values["ownInsuranceProfit"] != int64(108) || values["totalInsurance"] != int64(54) || values["totalHands"] != int64(2) {
+		t.Fatal(values)
+	}
+}
+
+func TestHoldemInsurancePreservesSignedNetAndSeparatesRoomInstances(t *testing.T) {
+	q := UserCenterQuery{UserID: 42, Kind: "battles", RoomType: 19, Page: 1, Size: 10}
+	rows := []UserCenterRecord{
+		{RoomType: 19, RoomID: 700000, UserID: 42, RoomInstanceID: "one", EndedAt: 1, Detail: json.RawMessage(`{"firstGameList":[{"uid":42,"totalInsuranceAmount":27,"winInsuranceScore":-27}]}`)},
+		{RoomType: 19, RoomID: 700000, UserID: 42, RoomInstanceID: "one", EndedAt: 2, Room: map[string]any{"totalInsurance": int64(36)}, Detail: json.RawMessage(`{"totalInsurance":9,"insuranceProfit":0}`)},
+		{RoomType: 19, RoomID: 700000, UserID: 42, RoomInstanceID: "two", EndedAt: 3, Detail: json.RawMessage(`{"totalInsurance":18,"insuranceProfit":108}`)},
+	}
+	summary, total, _, err := pageSettlementHistory(rows, q)
+	if err != nil || total != 2 || len(summary) != 2 {
+		t.Fatal(summary, err)
+	}
+	if summary[1].Aggregate["ownInsuranceProfit"] != int64(-27) || summary[1].Aggregate["totalInsurance"] != int64(36) ||
+		summary[0].Aggregate["ownInsuranceProfit"] != int64(108) || summary[0].Aggregate["totalInsurance"] != int64(18) {
+		t.Fatal(summary)
+	}
+}

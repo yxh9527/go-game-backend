@@ -16,13 +16,6 @@ import (
 	"go.uber.org/zap"
 )
 
-func settlementRoundQuery(number string) elastic.Query {
-	return elastic.NewBoolQuery().Should(
-		elastic.NewMatchPhraseQuery("roundID", number),
-		elastic.NewBoolQuery().Should(elastic.NewTermQuery("financialRoundID", number), elastic.NewTermQuery("financialRoundID.keyword", number)).MinimumNumberShouldMatch(1),
-	).MinimumNumberShouldMatch(1)
-}
-
 func SettlementList(ctx *gin.Context) {
 	startTime, errStart := strconv.ParseInt(ctx.Query("startTime"), 10, 0)
 	endTime, errEnd := strconv.ParseInt(ctx.Query("endTime"), 10, 0)

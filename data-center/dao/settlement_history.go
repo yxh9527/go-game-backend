@@ -68,6 +68,9 @@ func settlementHistoryRecord(financial *entity.CacheRecordsReq) (*UserCenterReco
 	row.Balance = &balance
 	row.FinancialRoundID = financial.SettlementRoundKey()
 	row.FinancialGameID = financial.GameId
+	if financial.FinancialRoundID != "" {
+		row.PublicRoundID = financial.RoundID
+	}
 	row.Aggregate = nil
 	return &row, nil
 }
@@ -134,6 +137,78 @@ func (es *ESDao) settlementHistory(ctx context.Context, q UserCenterQuery) ([]Us
 	return pageSettlementHistory(rows, q)
 }
 
+// A room summary is returned as one row. Sum each hand before dropping
+// earlier rows. A player's signed net is independent of the table's premiums.
+type holdemInsuranceSeat struct {
+	UID                  uint32
+	InsuranceBet         *int64
+	TotalInsuranceAmount int64
+	InsuranceProfit      *int64
+	WinInsuranceScore    *int64
+	WinInsurance         int64
+}
+
+func (p holdemInsuranceSeat) amounts() (int64, int64) {
+	premium, profit := p.TotalInsuranceAmount, p.WinInsurance
+	if p.InsuranceBet != nil {
+		premium = *p.InsuranceBet
+	}
+	if p.InsuranceProfit != nil {
+		profit = *p.InsuranceProfit
+	} else if p.WinInsuranceScore != nil {
+		profit = *p.WinInsuranceScore
+	}
+	return premium, profit
+}
+
+func holdemSeatTotals(players []holdemInsuranceSeat, uid uint32) (int64, int64) {
+	var premiums, own int64
+	for _, player := range players {
+		bet, net := player.amounts()
+		premiums += bet
+		if player.UID == uid {
+			own = net
+		}
+	}
+	return premiums, own
+}
+
+func holdemHandAmounts(row UserCenterRecord) (int64, int64) {
+	var players []holdemInsuranceSeat
+	if len(row.Players) > 0 && json.Unmarshal(row.Players, &players) == nil {
+		for _, player := range players {
+			if player.UID == row.UserID && player.InsuranceProfit != nil && player.InsuranceBet != nil {
+				return holdemSeatTotals(players, row.UserID)
+			}
+		}
+	}
+	// Older reports and settlements without a joined room document.
+	var detail struct {
+		TotalInsurance  *int64
+		InsuranceProfit *int64
+		PersonalPlayer  *holdemInsuranceSeat
+		FirstGameList   []holdemInsuranceSeat
+		Replay          struct{ FirstGameList []holdemInsuranceSeat }
+	}
+	if len(row.Detail) > 0 && json.Unmarshal(row.Detail, &detail) == nil {
+		if len(detail.FirstGameList) > 0 {
+			players = detail.FirstGameList
+		} else if len(detail.Replay.FirstGameList) > 0 {
+			players = detail.Replay.FirstGameList
+		} else if detail.PersonalPlayer != nil && detail.PersonalPlayer.UID == row.UserID {
+			players = []holdemInsuranceSeat{*detail.PersonalPlayer}
+		}
+	}
+	premiums, own := holdemSeatTotals(players, row.UserID)
+	if detail.TotalInsurance != nil {
+		premiums = *detail.TotalInsurance
+	}
+	if detail.InsuranceProfit != nil {
+		own = *detail.InsuranceProfit
+	}
+	return premiums, own
+}
+
 func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCenterRecord, int64, float64, error) {
 	sort.SliceStable(rows, func(i, j int) bool {
 		if rows[i].EndedAt == rows[j].EndedAt {
@@ -160,8 +235,16 @@ func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCe
 		rows = nil
 		for _, group := range groups {
 			latest := group[len(group)-1]
-			net, bet := int64(0), int64(0)
+			var net, bet, premiums, ownInsurance int64
 			for _, row := range group {
+				if row.RoomType == 19 {
+					paid, profit := holdemHandAmounts(row)
+					if paid < 0 || paid > cashMax-premiums || profit > cashMax-ownInsurance || profit < -cashMax-ownInsurance {
+						return nil, 0, 0, fmt.Errorf("room insurance outside score range")
+					}
+					premiums += paid
+					ownInsurance += profit
+				}
 				if bet > cashMax-row.EffectiveBet || net+row.Net > cashMax || net+row.Net < -cashMax {
 					return nil, 0, 0, fmt.Errorf("room history total outside score range")
 				}
@@ -169,6 +252,10 @@ func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCe
 				bet += row.EffectiveBet
 			}
 			latest.Aggregate = map[string]any{"net": net, "effectiveBet": bet, "totalHands": int64(len(group)), "startedAt": group[0].EndedAt}
+			if latest.RoomType == 19 {
+				latest.Aggregate["ownInsuranceProfit"] = ownInsurance
+				latest.Aggregate["totalInsurance"] = max(premiums, gogameNumber(latest.Room["totalInsurance"]))
+			}
 			rows = append(rows, latest)
 		}
 	}

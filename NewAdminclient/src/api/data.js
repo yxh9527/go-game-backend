@@ -361,6 +361,13 @@ export const getSettlement = (params) =>
     },
   });
 
+export const getSettlementReplay = (hash) =>
+  request({
+    url: "v2/settlement/replay",
+    method: "get",
+    params: { token: getToken(), hash },
+  });
+
 export const getQueryOrder = (params) =>
   request({
     url: "v2/queryOrder",

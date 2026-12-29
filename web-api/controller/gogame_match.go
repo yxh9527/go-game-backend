@@ -71,13 +71,21 @@ type matchEndpoint struct {
 }
 
 func discoverMatchEndpoint(ctx context.Context, redis redis.UniversalClient) (string, error) {
+	target, err := discoverServiceAddress(ctx, redis, "go-match")
+	if err != nil {
+		return "", err
+	}
+	return "http://" + target, nil
+}
+
+func discoverServiceAddress(ctx context.Context, redis redis.UniversalClient, name string) (string, error) {
 	if redis == nil {
-		return "", fmt.Errorf("match registry unavailable")
+		return "", fmt.Errorf("service registry unavailable")
 	}
 	var cursor uint64
 	var endpoints []matchEndpoint
 	for {
-		keys, next, err := redis.Scan(ctx, cursor, "/grpc/registry/go-match/go-match-*", 100).Result()
+		keys, next, err := redis.Scan(ctx, cursor, "/grpc/registry/"+name+"/"+name+"-*", 100).Result()
 		if err != nil {
 			return "", err
 		}
@@ -87,7 +95,7 @@ func discoverMatchEndpoint(ctx context.Context, redis redis.UniversalClient) (st
 				continue
 			}
 			var endpoint matchEndpoint
-			if json.Unmarshal([]byte(raw), &endpoint) != nil || endpoint.Name != "go-match" || endpoint.Addr == "" || endpoint.Port < 1 || endpoint.Port > 65535 {
+			if json.Unmarshal([]byte(raw), &endpoint) != nil || endpoint.Name != name || endpoint.Addr == "" || endpoint.Port < 1 || endpoint.Port > 65535 {
 				continue
 			}
 			endpoints = append(endpoints, endpoint)
@@ -98,10 +106,10 @@ func discoverMatchEndpoint(ctx context.Context, redis redis.UniversalClient) (st
 		}
 	}
 	if len(endpoints) == 0 {
-		return "", fmt.Errorf("match service is not registered")
+		return "", fmt.Errorf("service %s is not registered", name)
 	}
 	endpoint := endpoints[time.Now().UnixNano()%int64(len(endpoints))]
-	return "http://" + net.JoinHostPort(endpoint.Addr, strconv.Itoa(endpoint.Port)), nil
+	return net.JoinHostPort(endpoint.Addr, strconv.Itoa(endpoint.Port)), nil
 }
 
 func matchManagement(c *gin.Context, adminToken string, lookup func(context.Context) (string, error)) {

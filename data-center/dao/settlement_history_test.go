@@ -20,7 +20,11 @@ func financialHistoryHit(inning int64, ended, net, bet int64) map[string]any {
 func TestCashHistoryUsesOriginalLogAndRejectsAlteredOwnershipAmountsOrInit(t *testing.T) {
 	hit := financialHistoryHit(1, time.Now().UnixMilli(), 50, 100)
 	source := hit["_source"].(entity.CacheRecordsReq)
+	source.RoundID, source.FinancialRoundID = "7000000", "gg-original"
 	row, err := settlementHistoryRecord(&source)
+	if err != nil || row == nil || row.PublicRoundID != "7000000" || row.FinancialRoundID != "gg-original" || row.Inning != 1 {
+		t.Fatal("public ID confused with original inning or wallet key", row, err)
+	}
 	if err != nil || row == nil || row.Net != 50 || row.Balance == nil || *row.Balance != 1050 {
 		t.Fatal(row, err)
 	}

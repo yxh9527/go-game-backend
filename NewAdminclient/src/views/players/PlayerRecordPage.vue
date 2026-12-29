@@ -114,7 +114,7 @@ export default {
     columns() {
       return [
         { title: "流水号", key: "flowingWaterOn", minWidth: 220, align: "center" },
-        { title: "局号", key: "roundId", minWidth: 160, align: "center" },
+        { title: "局号", key: "roundId", minWidth: 320, align: "center" },
         {
           title: "时间",
           key: "createTime",

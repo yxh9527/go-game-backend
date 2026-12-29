@@ -98,12 +98,27 @@ func (esDao *ESDao) BulkRecordsSave(data []*entity.CacheRecordsReq) error {
 	if len(data) == 0 {
 		return nil
 	}
+	rows, err := entity.PublicRoundRows(data, func(script string, keys []string) ([]string, error) {
+		rds := RedisIns()
+		if rds == nil || rds.cli == nil {
+			return nil, fmt.Errorf("round counter Redis unavailable")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return rds.cli.Eval(ctx, script, keys).StringSlice()
+	})
+	if err != nil {
+		// Never lose a confirmed settlement just because numbering is unavailable.
+		zap.L().Error("public round unavailable, retaining original IDs", zap.Error(err))
+		rows = data
+	}
 	bulk := esDao.Client.Bulk().Retrier(elastic.NewStopRetrier())
-	for _, req := range data {
+	for i, req := range rows {
 		if req == nil || req.RoundID == "" {
 			return fmt.Errorf("record identity missing")
 		}
 		req.Hash = fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d|%d|%s", req.AgentId, req.UserId, req.SettlementRoundKey()))))
+		data[i].Hash = req.Hash
 		bulk.Add(elastic.NewBulkIndexRequest().Index(esindex.Settlement()).Id(req.Hash).Doc(req))
 	}
 	return saveCheckedBulk(bulk, len(data))

@@ -67,9 +67,9 @@ func TestSettlementReportAmountsUsePerRoomTypeScoreAndReserveUnits(t *testing.T)
 				AgentId: 7, UserId: 42, Currency: "CNY", Symbol: "test", Level: 1,
 				Bet: reservedBet.InexactFloat64(), Win: payout.InexactFloat64(),
 				ExBet: reservedBet.InexactFloat64(), ExWin: payout.InexactFloat64(),
-				Revenue: reservedBet.Mul(decimal.NewFromFloat(0.03)).InexactFloat64(),
+				Revenue:   reservedBet.Mul(decimal.NewFromFloat(0.03)).InexactFloat64(),
 				ExRevenue: reservedBet.Mul(decimal.NewFromFloat(0.03)).InexactFloat64(),
-				Chips: reservedBet.InexactFloat64(), Balance: 900.25,
+				Chips:     reservedBet.InexactFloat64(), Balance: 900.25,
 			}
 			report, err := json.Marshal(map[string]any{
 				"agentId": 7, "userId": 42, "currency": "CNY", "roomType": testCase.roomType,
@@ -188,20 +188,51 @@ func reportRound(count int) *financeRound {
 
 func TestFinalReportsUseTheGameRoundNumberAndPreserveFinancialIdentity(t *testing.T) {
 	round := reportRound(2)
-	for _, row := range round.Settlement.Reports {
-		row.Log = fmt.Sprintf(`{"completedDisplayReport":{"agentId":7,"userId":%d,"currency":"CNY","roomId":1400001,"roomInstanceId":"42e215ef-0b78-4a36-9cdf-0f23b1427c86","inning":1456}}`, row.UserId)
+	for i, row := range round.Settlement.Reports {
+		row.Log = fmt.Sprintf(`{"completedDisplayReport":{"agentId":7,"userId":%d,"currency":"CNY","roomId":1400001,"roomInstanceId":"42e215ef-0b78-4a36-9cdf-0f23b1427c86","inning":1456,"endedAt":%d}}`, row.UserId, 1798453993999+i)
 	}
 	rows, err := settlementReportBatch(round)
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("expected two reports, got %v, %v", rows, err)
 	}
+	rows, err = entity.PublicRoundRows(rows, func(_ string, keys []string) ([]string, error) {
+		if len(keys) != 2 || keys[1] != entity.PublicRoundNamespace+"hand:42e215ef-0b78-4a36-9cdf-0f23b1427c86:1456" {
+			t.Fatalf("expected a shared identity, got %v", keys)
+		}
+		return []string{"0"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, row := range rows {
-		if row.RoundID != "14000011456" || row.FinancialRoundID != round.RoundID || row.UserId != uint32(42+i) {
+		if row.RoundID != "14000010" || row.FinancialRoundID != round.RoundID || row.UserId != uint32(42+i) {
 			t.Fatalf("unexpected projection: %+v", row)
 		}
 		source := round.Settlement.Reports[i]
 		if source.RoundID != round.RoundID || source.FinancialRoundID != "" {
 			t.Fatalf("financial snapshot changed: %+v", source)
+		}
+	}
+}
+
+func TestEveryTableGameUsesRedisNumberWithoutTime(t *testing.T) {
+	for roomType := range settlementReportReserveFactors {
+		if roomType == 61 || roomType == 63 {
+			continue
+		}
+		round := reportRound(1)
+		round.Settlement.CompletedAt = 1798453993
+		round.Settlement.Reports[0].Log = fmt.Sprintf(`{"completedDisplayReport":{"agentId":7,"userId":42,"currency":"CNY","roomType":%d,"roomId":700000,"inning":2}}`, roomType)
+		for _, second := range []int64{1798453993, 1798453993, 1798453994} {
+			round.Settlement.CompletedAt = second
+			rows, err := settlementReportBatch(round)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err = entity.PublicRoundRows(rows, func(string, []string) ([]string, error) { return []string{"123"}, nil })
+			if err != nil || len(rows) != 1 || rows[0].RoundID != "700000123" || rows[0].SettlementRoundKey() != round.RoundID {
+				t.Fatalf("roomType=%d unexpected round projection: %v %v", roomType, rows, err)
+			}
 		}
 	}
 }

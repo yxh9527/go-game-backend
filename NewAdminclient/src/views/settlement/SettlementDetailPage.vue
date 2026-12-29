@@ -5,7 +5,7 @@
         <div>
           <div class="panel-kicker">Settlement</div>
           <div class="panel-title">注单详情</div>
-          <div class="panel-note">按 fgServer 注单详情结构展示 slots / fruits 游戏详情。</div>
+          <div class="panel-note">点击注单详情可查看本局牌面、下注与结算结果。</div>
         </div>
       </div>
       <div class="toolbar-row">
@@ -128,7 +128,7 @@ export default {
           align: "center",
           render: (h, { row }) => h("span", this.resolveGameName(row)),
         },
-        { title: "局号", key: "gameRoundNumber", minWidth: 220, align: "center" },
+        { title: "局号", key: "gameRoundNumber", minWidth: 320, align: "center" },
         { title: "用户ID", key: "userId", minWidth: 90, align: "center" },
         { title: "账号", key: "account", minWidth: 100, align: "center" },
         { title: "昵称", key: "nickName", minWidth: 100, align: "center" },

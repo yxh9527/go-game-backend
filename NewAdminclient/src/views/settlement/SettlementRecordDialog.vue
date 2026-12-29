@@ -1,6 +1,7 @@
 <template>
   <div class="record-dialog" :class="{ embedded: embedded }">
-    <template v-if="normalized.info">
+    <settlement-snapshot v-if="snapshot" :row="row" :snapshot="snapshot" />
+    <template v-else-if="normalized.info">
       <div class="record-hero">
         <div class="record-hero__main">
           <div class="record-kicker">{{ heroType }}</div>
@@ -235,6 +236,8 @@
 
 <script>
 import config from "@/config";
+import SettlementSnapshot from "./SettlementSnapshot.vue";
+import { settlementSnapshot } from "./settlementSnapshot";
 import {
   asImageList,
   asImageMatrix,
@@ -247,6 +250,7 @@ import {
 
 export default {
   name: "SettlementRecordDialog",
+  components: { SettlementSnapshot },
   props: {
     row: {
       type: Object,
@@ -262,6 +266,9 @@ export default {
     },
   },
   computed: {
+    snapshot() {
+      return settlementSnapshot(this.row);
+    },
     assetBase() {
       return this.ossUrl || config.ossUrl || "";
     },

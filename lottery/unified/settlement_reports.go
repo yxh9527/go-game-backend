@@ -103,10 +103,7 @@ func settlementReportBatch(round *financeRound) ([]*entity.CacheRecordsReq, erro
 		if err := attachSmartTaskSettlementProof(round, &row); err != nil {
 			return nil, err
 		}
-		if number := gameSettlementRoundNumber(&row, round); number != "" {
-			row.FinancialRoundID = row.RoundID
-			row.RoundID = number
-		}
+		identifyPublicRound(&row, round)
 		if round.Scratch == nil {
 			cleanLog, logErr := settlementLogWithoutDisplayReport(row.Log)
 			if logErr != nil {
@@ -234,14 +231,21 @@ func settlementLogWithoutDisplayReport(raw string) (string, error) {
 	return string(encoded), nil
 }
 
-// Use the same room and inning identity as the completed game replay.
-func gameSettlementRoundNumber(row *entity.CacheRecordsReq, round *financeRound) string {
-	if round.Scratch != nil {
-		return round.Scratch.Serial
+// No Redis access while the finance round lock is held. Pass a stable
+// identity to the bulk writer, including across pages of the same hand.
+func identifyPublicRound(row *entity.CacheRecordsReq, round *financeRound) {
+	// Missing room metadata is not evidence that this is an electronic game.
+	// Keep the financial number if no trusted prefix is available.
+	row.PublicRoundKey = fmt.Sprintf("legacy:%d:%s", row.AgentId, round.RoundID)
+	if ticket := round.Scratch; ticket != nil {
+		row.PublicRoundPrefix = ticket.RoomID
+		row.PublicRoundKey = fmt.Sprintf("ticket:%d:%s", row.AgentId, ticket.Serial)
+		return
 	}
 	var log struct {
 		Report struct {
 			RoomID   int64  `json:"roomId"`
+			Instance string `json:"roomInstanceId"`
 			Inning   int64  `json:"inning"`
 			AgentID  uint32 `json:"agentId"`
 			UserID   uint32 `json:"userId"`
@@ -249,14 +253,17 @@ func gameSettlementRoundNumber(row *entity.CacheRecordsReq, round *financeRound)
 		} `json:"completedDisplayReport"`
 	}
 	if json.Unmarshal([]byte(row.Log), &log) != nil {
-		return ""
+		return
 	}
 	report := log.Report
 	if report.RoomID < 1 || report.RoomID > 9007199254740991 ||
 		report.Inning < 1 || report.Inning > 9007199254740991 || report.AgentID != row.AgentId || report.UserID != row.UserId || report.Currency != row.Currency {
-		return ""
+		return
 	}
-	return fmt.Sprintf("%d%d", report.RoomID, report.Inning)
+	row.PublicRoundPrefix = report.RoomID
+	if report.Instance != "" {
+		row.PublicRoundKey = fmt.Sprintf("hand:%s:%d", report.Instance, report.Inning)
+	}
 }
 
 // Use only the already existing final round snapshots. No wallet, balance

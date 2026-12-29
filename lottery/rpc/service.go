@@ -180,7 +180,7 @@ func (d *LotteryService) SaveBill(agentId, playerId uint32, bet, award decimal.D
 }
 
 func (d *LotteryService) SaveRecord(record *entity.CacheRecordsReq) *entity.CacheRecordsReq {
-	hashStr := fmt.Sprintf("%d|%d|%s", record.AgentId, record.UserId, record.RoundID)
+	hashStr := fmt.Sprintf("%d|%d|%s", record.AgentId, record.UserId, record.SettlementRoundKey())
 	record.Hash = fmt.Sprintf("%x", md5.Sum([]byte(hashStr)))
 	d.recordsCache.lock.Lock()
 	defer d.recordsCache.lock.Unlock()

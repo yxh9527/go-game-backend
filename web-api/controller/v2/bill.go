@@ -21,7 +21,7 @@ import (
 	"go.uber.org/zap"
 )
 
-var publicBillRound = regexp.MustCompile(`^[1-9][0-9]{1,31}$`)
+var publicBillRound = regexp.MustCompile(`^[1-9]([0-9]{1,31}|[0-9]{10,25}.{1,256})$`)
 
 func billRoundFilter(ctx context.Context, es *elastic.Client, number string, account []elastic.Query) (elastic.Query, error) {
 	direct := elastic.NewMatchPhraseQuery("roundId", number)
@@ -31,10 +31,7 @@ func billRoundFilter(ctx context.Context, es *elastic.Client, number string, acc
 
 	// Public round IDs belong to settlement documents. Flowing water retains
 	// the original financial round ID for deduplication and reconciliation.
-	query := elastic.NewBoolQuery().Filter(account...).Filter(elastic.NewBoolQuery().Should(
-		elastic.NewTermQuery("roundID.keyword", number),
-		elastic.NewMatchPhraseQuery("roundID", number),
-	).MinimumNumberShouldMatch(1))
+	query := elastic.NewBoolQuery().Filter(account...).Filter(publicSettlementQuery(number))
 	const limit = 1000
 	result, err := es.Search().Index(esindex.Settlement()).Query(query).
 		FetchSourceContext(elastic.NewFetchSourceContext(true).Include("roundID", "financialRoundID")).
@@ -66,7 +63,7 @@ func billDisplayRounds(ctx context.Context, es *elastic.Client, bills []*view.Bi
 	rows := make(map[string][]*view.Bill)
 	lookup := es.MultiGet()
 	for _, bill := range bills {
-		if !strings.HasPrefix(bill.OfficeNumber, "gg-") || bill.UserId <= 0 {
+		if bill.OfficeNumber == "" || bill.UserId <= 0 {
 			continue
 		}
 		// This is the same document key used by lottery when saving go_gp_settlement.
