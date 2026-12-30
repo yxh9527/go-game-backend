@@ -186,6 +186,34 @@ func reportRound(count int) *financeRound {
 	return round
 }
 
+func TestOpeningRoundNumberIsFrozenAcrossSettlementAndIndexing(t *testing.T) {
+	round := reportRound(2)
+	for i, row := range round.Settlement.Reports {
+		row.Log = fmt.Sprintf(`{"completedDisplayReport":{"agentId":7,"userId":%d,"currency":"CNY","roomId":700000,"roomInstanceId":"fc7f8875-cc24-46c9-b4ba-e1f55bd3eb3a","inning":2,"inningId":"fc7f8875-cc24-46c9-b4ba-e1f55bd3eb3a:2","detail":{"publicRoundId":"700000120"}}}`, 42+i)
+	}
+	rows, err := settlementReportBatch(round)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = entity.PublicRoundRows(rows, func(string, []string) ([]string, error) {
+		t.Fatal("already numbered hand allocated again at settlement")
+		return nil, nil
+	})
+	if err != nil || len(rows) != 2 {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.RoundID != "700000120" || row.SettlementRoundKey() != round.RoundID {
+			t.Fatal(row)
+		}
+	}
+	for _, bad := range []string{"700000", "70000001", "700000-1", "700000100000000", "800000120"} {
+		if entity.ValidTableRoundNumber(700000, bad) {
+			t.Fatal(bad)
+		}
+	}
+}
+
 func TestFinalReportsUseTheGameRoundNumberAndPreserveFinancialIdentity(t *testing.T) {
 	round := reportRound(2)
 	for i, row := range round.Settlement.Reports {

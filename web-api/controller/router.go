@@ -74,6 +74,7 @@ func CheckPermissions() gin.HandlerFunc {
 				c.Abort()
 				return
 			}
+			c.Set("accountType", int(loginInfo.UserType))
 			c.Set("agentId", int64(loginInfo.AgentId))
 			c.Set("id", int64(loginInfo.Id))
 			c.Set("name", loginInfo.Name)

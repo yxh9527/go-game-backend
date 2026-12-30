@@ -3,6 +3,7 @@ package entity
 import (
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // Keep the same cluster slot, identity and expiry as shared/public-round.ts.
@@ -22,6 +23,17 @@ for i = 2, #KEYS do
   result[i - 1] = tostring(value)
 end
 return result`
+
+// Only accept the unpadded output of the shared counter for this room.
+func ValidTableRoundNumber(room int64, value string) bool {
+	prefix := strconv.FormatInt(room, 10)
+	if room <= 0 || !strings.HasPrefix(value, prefix) {
+		return false
+	}
+	suffix := value[len(prefix):]
+	n, err := strconv.ParseUint(suffix, 10, 32)
+	return err == nil && n <= 99999999 && strconv.FormatUint(n, 10) == suffix
+}
 
 // Assign public IDs on copies at the ES boundary, after financial settlement.
 // One script per bulk, including batches with multiple players in the same hand.

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"web-api/common"
 	"web-api/dao"
 
 	"github.com/alicebob/miniredis/v2"
@@ -26,19 +27,26 @@ import (
 
 type testReplayServer struct {
 	services.UnimplementedGogameStorageServiceServer
-	t     *testing.T
-	ref   replayQuery
-	calls atomic.Int32
+	t          *testing.T
+	ref        replayQuery
+	calls      atomic.Int32
+	adminCalls atomic.Int32
 }
 
 func (s *testReplayServer) Call(ctx context.Context, req *services.GogameStorageRequest) (*services.GogameStorageResponse, error) {
 	reply := s.ref
-	if s.calls.Add(1) > 1 {
+	admin := req.Operation == "adminSettlementSnapshot"
+	if !admin && s.calls.Add(1) > 1 {
 		reply.RoomInstanceID = "42e215ef-0b78-4a36-9cdf-0f23b1427c87"
 		reply.InningID = reply.RoomInstanceID + ":2"
 	}
 	var q map[string]any
-	if req.Operation != "userCenter" || json.Unmarshal([]byte(req.Payload), &q) != nil || q["kind"] != "round" ||
+	if admin {
+		s.adminCalls.Add(1)
+		if json.Unmarshal([]byte(req.Payload), &q) != nil || q["hash"] != strings.Repeat("a", 32) || q["agentId"] != float64(7) || q["userId"] != float64(42) || len(q) != 3 {
+			s.t.Error("admin query must bind to the original settlement")
+		}
+	} else if req.Operation != "userCenter" || json.Unmarshal([]byte(req.Payload), &q) != nil || q["kind"] != "round" ||
 		q["roomInstanceId"] != s.ref.RoomInstanceID || q["userId"] != float64(42) || q["agentId"] != float64(7) ||
 		q["inning"] != float64(2) || q["roomId"] != float64(700000) || q["currency"] != "CNY" ||
 		q["startTime"] != float64(s.ref.EndedAt) || q["endTime"] != float64(s.ref.EndedAt+300) {
@@ -119,11 +127,47 @@ func TestSettlementReplayScopedSnapshot(t *testing.T) {
 			}
 		}
 	}
+	for i := 0; i < 2; i++ {
+		snapshot, err := readSettlementSnapshot(context.Background(), rd, "fixture", server.ref, row.BeginTime, hash)
+		b, _ := json.Marshal(snapshot)
+		if err != nil || !strings.Contains(string(b), `"adminTable":true`) || !strings.Contains(string(b), `"handPais":[28,29]`) || strings.Contains(string(b), "wallet") {
+			t.Fatal("missing admin-only cards", err, string(b))
+		}
+	}
+	if server.adminCalls.Load() != 1 || strings.Contains(run(7), "28,29") {
+		t.Fatal("admin and agent caches must be isolated")
+	}
 	if server.calls.Load() != 1 {
 		t.Fatal("expected cached result")
 	}
 	mr.FastForward(181 * time.Second)
 	if !strings.Contains(run(7), `"scope":"personal"`) {
 		t.Fatal("wrong room instance returned")
+	}
+}
+
+func TestTableSnapshotRolesAndMaskedView(t *testing.T) {
+	for _, role := range []common.ACCOUNT_TYPE{common.M, common.A, common.S, 0} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("accountType", int(role))
+		c.Request = httptest.NewRequest("GET", "/?adminTable=true&accountType=1", nil)
+		if canReadTableSnapshot(c, true) || canReadTableSnapshot(c, false) != (role == common.M || role == common.A) {
+			t.Fatalf("role %d", role)
+		}
+	}
+	q := replayQuery{replayRef: replayRef{RoomType: 19, RoomID: 700000, Inning: 2, RoomInstanceID: "instance"}, UserID: 42, AgentID: 7, Currency: "CNY"}
+	raw, _ := json.Marshal(map[string]any{"records": []any{struct {
+		replayQuery
+		Detail gin.H `json:"detail"`
+	}{q, gin.H{"commonCards": []int{4, 5, 6}, "firstGameList": []gin.H{{"uid": 42, "handPais": []int{0, 12}}, {"uid": 43, "showCards": []int{}, "handPais": []int{7, 8}, "isBot": true, "folded": true, "score": -80, "xiaZhuData": 80, "balance": 1000}}}}}})
+	for _, admin := range []bool{true, false} {
+		result := replaySnapshot(raw, q, admin)
+		if result == nil {
+			t.Fatal("missing hand")
+		}
+		b, _ := json.Marshal(result)
+		if strings.Contains(string(b), "balance") || strings.Contains(string(b), `"handPais":[7,8]`) != admin || strings.Contains(string(b), `"adminTable":true`) != admin {
+			t.Fatal(string(b))
+		}
 	}
 }

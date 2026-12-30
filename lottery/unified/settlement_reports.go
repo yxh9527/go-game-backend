@@ -246,6 +246,10 @@ func identifyPublicRound(row *entity.CacheRecordsReq, round *financeRound) {
 		Report struct {
 			RoomID   int64  `json:"roomId"`
 			Instance string `json:"roomInstanceId"`
+			InningID string `json:"inningId"`
+			Detail   struct {
+				PublicRoundID string `json:"publicRoundId"`
+			} `json:"detail"`
 			Inning   int64  `json:"inning"`
 			AgentID  uint32 `json:"agentId"`
 			UserID   uint32 `json:"userId"`
@@ -260,6 +264,15 @@ func identifyPublicRound(row *entity.CacheRecordsReq, round *financeRound) {
 		report.Inning < 1 || report.Inning > 9007199254740991 || report.AgentID != row.AgentId || report.UserID != row.UserId || report.Currency != row.Currency {
 		return
 	}
+	// New tables bind the number at opening. Reuse the settled snapshot
+	// even after the temporary Redis mapping has expired.
+	if report.Instance != "" && report.InningID == fmt.Sprintf("%s:%d", report.Instance, report.Inning) &&
+		entity.ValidTableRoundNumber(report.RoomID, report.Detail.PublicRoundID) {
+		row.FinancialRoundID = row.RoundID
+		row.RoundID = report.Detail.PublicRoundID
+		return
+	}
+	// Older servers and hands that closed before the allocation reply.
 	row.PublicRoundPrefix = report.RoomID
 	if report.Instance != "" {
 		row.PublicRoundKey = fmt.Sprintf("hand:%s:%d", report.Instance, report.Inning)

@@ -43,13 +43,14 @@ func TestRoomHistoryWritesOneValidatedDocumentAndConfirmsIndex(t *testing.T) {
 	dd, es, _ := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), `"_index":"go_gogame_room_records"`) || !strings.Contains(string(body), `"create"`) || !strings.Contains(string(body), `"roomInstanceId"`) {
+		if !strings.Contains(string(body), `"roundID":"700000120"`) || !strings.Contains(string(body), `"_index":"go_gogame_room_records"`) || !strings.Contains(string(body), `"create"`) || !strings.Contains(string(body), `"roomInstanceId"`) {
 			t.Error("room history write missing deterministic source", string(body))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"errors":false,"items":[{"create":{"status":201}}]}`)
 	})
 	record := roomHistoryFixture()
+	record.Room["publicRoundId"] = "700000120"
 	value, err := dd.WriteRoomHandHistory(context.Background(), es, []RoomHandHistoryRecord{record})
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +104,8 @@ func TestHoldemRoomInsuranceIncludesSatOutHandsButOnlyViewerProfit(t *testing.T)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
 	})
+	// Keep the complete fixture inside the requested window, even on fast hosts.
+	q.EndTime = last.EndedAt + 1
 	var rows []UserCenterRecord
 	for _, hand := range []RoomHandHistoryRecord{first, last} {
 		rows = append(rows, UserCenterRecord{
@@ -138,5 +141,77 @@ func TestHoldemInsurancePreservesSignedNetAndSeparatesRoomInstances(t *testing.T
 	if summary[1].Aggregate["ownInsuranceProfit"] != int64(-27) || summary[1].Aggregate["totalInsurance"] != int64(36) ||
 		summary[0].Aggregate["ownInsuranceProfit"] != int64(108) || summary[0].Aggregate["totalInsurance"] != int64(18) {
 		t.Fatal(summary)
+	}
+}
+
+func TestBattleRoomSnapshotByDocumentIDBeforeRefresh(t *testing.T) {
+	room := roomHistoryFixture()
+	room.RoomInstanceID = "fc7f8875-cc24-46c9-b4ba-e1f55bd3eb3a"
+	room.InningID = room.RoomInstanceID + ":7"
+	room.ID = room.InningID
+	room.Room = map[string]any{
+		"smallBlind": 10, "bigBlind": 20, "maxBottomPool": 2032, "totalTakeIn": 14500,
+		"createdAt": room.CreatedAt, "roomResults": []any{map[string]any{"uid": 42}, map[string]any{"uid": 90000001}},
+	}
+	room.Players = json.RawMessage(`[{"uid":42,"insuranceBet":111,"insuranceProfit":-111},{"uid":90000001,"handPais":[7,8],"showCards":[]}]`)
+	docID := roomHistoryDocumentID(room)
+	_, es, q := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		if strings.HasSuffix(r.URL.Path, "/_search") {
+			for _, field := range []string{`"roomInstanceId"`, `"roomInstanceId.keyword"`, room.RoomInstanceID} {
+				if !strings.Contains(string(body), field) {
+					t.Errorf("missing scope %s", field)
+				}
+			}
+			fmt.Fprint(w, `{"hits":{"hits":[]}}`)
+			return
+		}
+		if r.URL.Path != "/_mget" || r.URL.Query().Get("realtime") != "true" || !strings.Contains(string(body), docID) {
+			t.Errorf("invalid lookup %s", r.URL)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"docs": []any{map[string]any{"found": true, "_id": docID, "_source": room}}})
+	})
+	q.EndTime = room.EndedAt + 1
+	row := UserCenterRecord{AgentID: 7, UserID: 42, Currency: "CNY", RoomID: room.RoomID, RoomType: 19, RoomInstanceID: room.RoomInstanceID,
+		Inning: 7, InningID: room.InningID, EndedAt: room.EndedAt, Net: -901, EffectiveBet: 901}
+	joined, err := es.attachRoomHistory(context.Background(), q, []UserCenterRecord{row})
+	if err != nil || len(joined) != 1 {
+		t.Fatal(err)
+	}
+	summary, _, _, err := pageSettlementHistory(joined, q)
+	if err != nil || len(summary) != 1 {
+		t.Fatal(err)
+	}
+	got := summary[0]
+	if gogameNumber(got.Room["smallBlind"]) != 10 || gogameNumber(got.Room["maxBottomPool"]) != 2032 ||
+		gogameNumber(got.Room["totalTakeIn"]) != 14500 || len(got.Room["roomResults"].([]any)) != 2 ||
+		got.Aggregate["ownInsuranceProfit"] != int64(-111) || got.Aggregate["totalInsurance"] != int64(111) || got.Aggregate["net"] != int64(-901) {
+		t.Fatal("incomplete summary", got.Room, got.Aggregate)
+	}
+	if strings.Contains(string(got.Players), "[7,8]") {
+		t.Fatal("opponent cards leaked")
+	}
+	q.UserID = 999
+	joined, err = es.attachRoomHistory(context.Background(), q, []UserCenterRecord{row})
+	if err != nil || len(joined) != 0 {
+		t.Fatal("non-participant saw the shared room", err)
+	}
+}
+
+func TestPendingHandRetainsOnlySameInstanceScoreboard(t *testing.T) {
+	prev := UserCenterRecord{RoomType: 19, RoomID: 700000, RoomInstanceID: "first", Inning: 1, EndedAt: 100, Net: 10, Room: map[string]any{"smallBlind": int64(10)}}
+	last := prev
+	last.Room = nil
+	last.Inning = 2
+	last.EndedAt = 200
+	last.Net = -901
+	other := last
+	other.RoomInstanceID = "second"
+	other.EndedAt = 300
+	result, _, _, err := pageSettlementHistory([]UserCenterRecord{prev, last, other}, UserCenterQuery{Kind: "battles", RoomType: 19, Page: 1, Size: 10})
+	if err != nil || len(result) != 2 || result[0].Room != nil || result[1].Room["smallBlind"] != int64(10) ||
+		result[1].Aggregate["net"] != int64(-891) || result[1].Aggregate["roomSummaryPending"] != true {
+		t.Fatal(result, err)
 	}
 }

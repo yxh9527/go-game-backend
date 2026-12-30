@@ -79,6 +79,14 @@ func (d *gogameStorageService) Call(ctx context.Context, req *services.GogameSto
 			return nil, status.Error(codes.Unavailable, "task resolution source unavailable")
 		}
 		value, err = repository.ResolveSmartTask(ctx, d.es, req.Payload)
+	} else if req.Operation == "adminSettlementSnapshot" {
+		if d.es == nil {
+			return nil, status.Error(codes.Unavailable, "settlement source unavailable")
+		}
+		var query dao.AdminSnapshotQuery
+		if err = dao.DecodeGogameJSON(req.Payload, &query); err == nil {
+			value, err = d.es.AdminSettlementSnapshot(ctx, query)
+		}
 	} else if req.Operation == "scratchHistory" {
 		repository, ok := d.db.(*dao.DBDao)
 		if !ok || d.es == nil {

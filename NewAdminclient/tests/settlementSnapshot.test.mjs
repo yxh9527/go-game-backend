@@ -71,3 +71,26 @@ test("malformed logs, tickets and slots leave the previous dialog in charge", ()
   for (const input of [null, {log:"{"}, {log:{info:{grids:[]}}}, row(61,{}), row(63,{})])
     assert.equal(settlementSnapshot(input),null);
 });
+
+test("admin table displays hidden and folded hands, original chips and opponent net", () => {
+  const data = row(19, {commonCards:[0, 1, 2, 3, 22], pot: 500});
+  const firstGameList = [
+    { uid:10, handPais:[15,19], insuranceBet:18, insuranceProfit:108 },
+    { uid:11, handPais:[4,14], showCards:[], folded:true, score:-150, xiaZhuData:150 },
+    { uid:90000123, handPais:[12,11], showCards:[], isBot:true, score:16, xiaZhuData:76 },
+  ];
+  const view = settlementSnapshot(data, { adminTable:true, firstGameList });
+  assert.deepEqual(view.seats[1].hands[0][1], [4,14]);
+  assert.equal(view.seats[1].rank, "同花顺");
+  assert.equal(view.seats[1].folded,true);
+  assert.equal(view.seats[1].bet,1.5);
+  assert.equal(view.seats[1].net,-1.5);
+  assert.equal(view.seats[2].bot,true);
+  assert.equal(view.seats[2].rank,"同花");
+  assert.equal(view.seats[0].net.toFixed(2),"1.34");
+  assert.deepEqual(settlementSnapshot(data,{firstGameList}).seats[1].hands[0][1],[-1,-1]);
+  const noBoard = settlementSnapshot(row(19,{}),{adminTable:true,firstGameList});
+  assert.equal(noBoard.seats[1].rank,undefined);
+  const zjh = settlementSnapshot(row(25,{}),{adminTable:true,firstGameList:[{uid:10,handPais:[0,13,26]}]});
+  assert.equal(zjh.seats[0].rank,"豹子");
+});

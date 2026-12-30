@@ -1,6 +1,7 @@
 package dao
 
 import (
+	"app/entity"
 	"app/esindex"
 	"bytes"
 	"context"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/olivere/elastic/v7"
+	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -19,6 +21,7 @@ import (
 var roomInstancePattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 
 type RoomHandHistoryRecord struct {
+	RoundID        string                     `json:"roundID,omitempty"`
 	ID             string                     `json:"id"`
 	AgentID        uint32                     `json:"agentId"`
 	GameID         string                     `json:"gameId"`
@@ -105,7 +108,13 @@ func (dd *DBDao) WriteRoomHandHistory(ctx context.Context, es *ESDao, records []
 	if es == nil || es.es == nil {
 		return nil, status.Error(codes.Unavailable, "room history ES unavailable")
 	}
-	for _, record := range records {
+	for i, record := range records {
+		// Derive the searchable display ID from the bound snapshot, keeping
+		// document identity and player authorization independent of it.
+		records[i].RoundID = ""
+		if number, ok := record.Room["publicRoundId"].(string); ok && entity.ValidTableRoundNumber(record.RoomID, number) {
+			records[i].RoundID = number
+		}
 		var players []roomHistoryPlayer
 		if err := json.Unmarshal(record.Players, &players); err != nil || len(players) == 0 {
 			return nil, status.Error(codes.InvalidArgument, "room history participants required")
@@ -139,6 +148,10 @@ func (dd *DBDao) WriteRoomHandHistory(ctx context.Context, es *ESDao, records []
 		}
 		for _, result := range item {
 			if result == nil || result.Status < 200 || result.Status >= 300 && result.Status != 409 {
+				if result != nil && result.Error != nil {
+					zap.L().Error("room history write rejected", zap.String("inningId", records[i].InningID),
+						zap.Int("status", result.Status), zap.String("type", result.Error.Type))
+				}
 				return nil, status.Error(codes.Unavailable, "room history storage rejected batch")
 			}
 			if result.Status == 409 {
@@ -283,7 +296,11 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 	filter := elastic.NewBoolQuery().Filter(
 		elastic.NewTermQuery("agentId", q.AgentID),
 		elastic.NewMatchPhraseQuery("currency", q.Currency),
-		elastic.NewTermsQuery("roomInstanceId.keyword", roomIDs...),
+		// Both explicit keyword mappings and dynamically created text + keyword mappings exist.
+		elastic.NewBoolQuery().Should(
+			elastic.NewTermsQuery("roomInstanceId", roomIDs...),
+			elastic.NewTermsQuery("roomInstanceId.keyword", roomIDs...),
+		).MinimumNumberShouldMatch(1),
 		elastic.NewRangeQuery("endedAt").Gte(q.StartTime).Lte(q.EndTime),
 	)
 	if q.RoomType > 0 {
@@ -306,7 +323,8 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 			if err := json.Unmarshal(hit.Source, &room); err != nil {
 				return nil, err
 			}
-			if room.AgentID != q.AgentID || room.InningID == "" || !roomInstancePattern.MatchString(room.RoomInstanceID) {
+			if !ids[room.RoomInstanceID] || room.AgentID != q.AgentID || room.Currency != q.Currency ||
+				room.InningID != fmt.Sprintf("%s:%d", room.RoomInstanceID, room.Inning) || room.EndedAt < q.StartTime || room.EndedAt > q.EndTime {
 				continue
 			}
 			if (q.Kind == "battles" || q.Kind == "room") && room.RoomType == 19 && room.Currency == q.Currency {
@@ -330,10 +348,14 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 			byID[room.InningID] = room
 		}
 	}
+	if err := es.loadMissingRoomHands(ctx, q, rows, byID); err != nil {
+		return nil, err
+	}
 	attached := make([]UserCenterRecord, 0, len(rows))
 	for _, row := range rows {
 		room, ok := byID[row.InningID]
-		if !ok || room.RoomInstanceID != row.RoomInstanceID || room.RoomID != row.RoomID || room.Inning != row.Inning || room.RoomType != row.RoomType {
+		if !ok || room.RoomInstanceID != row.RoomInstanceID || room.RoomID != row.RoomID || room.Inning != row.Inning || room.RoomType != row.RoomType ||
+			(row.GameID != "" && room.GameID != row.GameID) {
 			if q.Kind == "replay" && tableCenterRoom(row.RoomType) {
 				continue
 			}
@@ -350,6 +372,9 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 		row.Players = players
 		row.Detail = detail
 		row.Room = room.Room
+		if row.PublicRoundID == "" && entity.ValidTableRoundNumber(room.RoomID, room.RoundID) {
+			row.PublicRoundID = room.RoundID
+		}
 		row.PrivateRoom = room.PrivateRoom
 		if q.Kind == "replay" {
 			var values map[string]json.RawMessage
@@ -360,4 +385,58 @@ func (es *ESDao) attachRoomHistory(ctx context.Context, q UserCenterQuery, rows 
 		attached = append(attached, row)
 	}
 	return attached, nil
+}
+
+// A settlement may become searchable before the room index refreshes.
+// Look up only missing hands by the same document ID used by the writer.
+// This is a read, never a replay of the settlement or a second write.
+func (es *ESDao) loadMissingRoomHands(ctx context.Context, q UserCenterQuery, rows []UserCenterRecord, byID map[string]RoomHandHistoryRecord) error {
+	const batchSize = 50
+	missing := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, row := range rows {
+		if !tableCenterRoom(row.RoomType) || !roomInstancePattern.MatchString(row.RoomInstanceID) ||
+			row.InningID != fmt.Sprintf("%s:%d", row.RoomInstanceID, row.Inning) || seen[row.InningID] {
+			continue
+		}
+		if _, ok := byID[row.InningID]; ok {
+			continue
+		}
+		seen[row.InningID] = true
+		missing = append(missing, row.InningID)
+	}
+	for len(missing) > 0 {
+		batch := missing[:min(len(missing), batchSize)]
+		missing = missing[len(batch):]
+		lookup := es.es.MultiGet().Realtime(true)
+		for _, id := range batch {
+			key := roomHistoryDocumentID(RoomHandHistoryRecord{AgentID: q.AgentID, InningID: id})
+			lookup.Add(elastic.NewMultiGetItem().Index(roomHistoryIndex()).Id(key))
+		}
+		result, err := lookup.Do(ctx)
+		if err != nil {
+			return err
+		}
+		if result == nil || len(result.Docs) != len(batch) {
+			return status.Error(codes.Unavailable, "incomplete room lookup")
+		}
+		for i, doc := range result.Docs {
+			if doc == nil || (doc.Error != nil && doc.Error.Type != "index_not_found_exception") {
+				return status.Error(codes.Unavailable, "room lookup failed")
+			}
+			if !doc.Found {
+				continue
+			}
+			var room RoomHandHistoryRecord
+			if err := json.Unmarshal(doc.Source, &room); err != nil {
+				return err
+			}
+			if room.AgentID != q.AgentID || room.Currency != q.Currency || room.InningID != batch[i] ||
+				roomHistoryDocumentID(room) != doc.Id || room.EndedAt < q.StartTime || room.EndedAt > q.EndTime {
+				continue
+			}
+			byID[room.InningID] = room
+		}
+	}
+	return nil
 }

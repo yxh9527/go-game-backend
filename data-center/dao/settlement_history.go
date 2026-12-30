@@ -68,7 +68,9 @@ func settlementHistoryRecord(financial *entity.CacheRecordsReq) (*UserCenterReco
 	row.Balance = &balance
 	row.FinancialRoundID = financial.SettlementRoundKey()
 	row.FinancialGameID = financial.GameId
-	if financial.FinancialRoundID != "" {
+	// Preserve the settlement's public number even for historical records
+	// that only stored it on the outer document, never the wallet UUID.
+	if financial.FinancialRoundID != "" || entity.ValidTableRoundNumber(row.RoomID, financial.RoundID) {
 		row.PublicRoundID = financial.RoundID
 	}
 	row.Aggregate = nil
@@ -235,6 +237,19 @@ func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCe
 		rows = nil
 		for _, group := range groups {
 			latest := group[len(group)-1]
+			// Do not discard the table's last confirmed summary when the
+			// most recent settlement is visible before its shared document.
+			pending := latest.RoomType == 19 && latest.RoomInstanceID != "" && latest.Room == nil
+			if pending {
+				for i := len(group) - 2; i >= 0; i-- {
+					prev := group[i]
+					if prev.Room != nil && prev.RoomID == latest.RoomID && prev.RoomType == latest.RoomType &&
+						prev.GameID == latest.GameID && prev.PlayMode == latest.PlayMode {
+						latest.Room = prev.Room
+						break
+					}
+				}
+			}
 			var net, bet, premiums, ownInsurance int64
 			for _, row := range group {
 				if row.RoomType == 19 {
@@ -253,6 +268,9 @@ func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCe
 			}
 			latest.Aggregate = map[string]any{"net": net, "effectiveBet": bet, "totalHands": int64(len(group)), "startedAt": group[0].EndedAt}
 			if latest.RoomType == 19 {
+				if pending {
+					latest.Aggregate["roomSummaryPending"] = true
+				}
 				latest.Aggregate["ownInsuranceProfit"] = ownInsurance
 				latest.Aggregate["totalInsurance"] = max(premiums, gogameNumber(latest.Room["totalInsurance"]))
 			}
@@ -292,6 +310,26 @@ func pageSettlementHistory(rows []UserCenterRecord, q UserCenterQuery) ([]UserCe
 	end := from + size
 	if end > len(rows) {
 		end = len(rows)
+	}
+	// Joining the shared hand replaces Detail. Apply the authoritative ID
+	// after that join, including for older halls that only flatten Detail.
+	if q.Kind == "hands" || q.Kind == "round" {
+		for i := from; i < end; i++ {
+			row := &rows[i]
+			if row.PublicRoundID == "" || len(row.Detail) == 0 {
+				continue
+			}
+			var detail map[string]json.RawMessage
+			if err := json.Unmarshal(row.Detail, &detail); err != nil || detail == nil {
+				continue
+			}
+			detail["publicRoundId"], _ = json.Marshal(row.PublicRoundID)
+			encoded, err := json.Marshal(detail)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			row.Detail = encoded
+		}
 	}
 	return rows[from:end], total, float64(totalScore), nil
 }

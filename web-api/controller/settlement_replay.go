@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"time"
+	"web-api/common"
 	"web-api/dao"
 
 	"github.com/gin-gonic/gin"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
+var errStorageNotConfigured = fmt.Errorf("storage credential not configured")
 var settlementHash = regexp.MustCompile("^[a-f0-9]{32}$")
 var instanceUUID = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
 
@@ -44,9 +46,18 @@ type replayRead func(context.Context, replayQuery, int64) (gin.H, error)
 func settlementReplay(token string, agentRoute bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		serveReplay(c, dao.Es(), agentRoute, func(ctx context.Context, q replayQuery, played int64) (gin.H, error) {
+			if canReadTableSnapshot(c, agentRoute) {
+				return readSettlementSnapshot(ctx, dao.RedisIns(), token, q, played, c.Query("hash"))
+			}
 			return readPlayerReplay(ctx, dao.RedisIns(), token, q, played)
 		})
 	}
+}
+
+// Scope is derived exclusively from the authenticated account and route.
+func canReadTableSnapshot(c *gin.Context, agentRoute bool) bool {
+	role := common.ACCOUNT_TYPE(c.GetInt("accountType"))
+	return !agentRoute && (role == common.M || role == common.A)
 }
 
 // Resolve the identity from a server-side settlement. A browser may only
@@ -109,7 +120,11 @@ func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read repla
 	q := replayQuery{replayRef: *ref, UserID: row.UserId, AgentID: row.AgentId, Currency: row.CurrencyType}
 	result, err := read(ctx, q, row.BeginTime)
 	if err != nil {
-		personal("桌面快照暂不可用")
+		if err == errStorageNotConfigured {
+			personal("管理服务尚未配置 data-center 存储凭证")
+		} else {
+			personal("桌面快照暂不可用")
+		}
 		return
 	}
 	if result == nil {
@@ -120,7 +135,14 @@ func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read repla
 }
 
 func readPlayerReplay(ctx context.Context, rd *dao.RedisDao, token string, q replayQuery, played int64) (gin.H, error) {
-	if rd == nil || rd.Client == nil || token == "" {
+	return readSettlementSnapshot(ctx, rd, token, q, played, "")
+}
+
+func readSettlementSnapshot(ctx context.Context, rd *dao.RedisDao, token string, q replayQuery, played int64, adminHash string) (gin.H, error) {
+	if token == "" {
+		return nil, errStorageNotConfigured
+	}
+	if rd == nil || rd.Client == nil {
 		return nil, fmt.Errorf("replay service unavailable")
 	}
 	// Include both timestamps since accounting and room snapshots can straddle a second.
@@ -134,7 +156,20 @@ func readPlayerReplay(ctx context.Context, rd *dao.RedisDao, token string, q rep
 	if err != nil {
 		return nil, err
 	}
-	cacheKey := fmt.Sprintf("admin:replay:v1:%x", sha256.Sum256(payload))
+	operation := "userCenter"
+	if adminHash != "" {
+		operation = "adminSettlementSnapshot"
+		payload, err = json.Marshal(gin.H{"hash": adminHash, "agentId": q.AgentID, "userId": q.UserID})
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Never serve full table cards to the player-scoped route or a reused hash.
+	identity, err := json.Marshal(q)
+	if err != nil {
+		return nil, err
+	}
+	cacheKey := fmt.Sprintf("admin:replay:v2:%s:%x", operation, sha256.Sum256(append(payload, identity...)))
 	if raw, err := rd.Client.Get(ctx, cacheKey).Result(); err == nil {
 		var cached gin.H
 		if json.Unmarshal([]byte(raw), &cached) == nil && cached != nil {
@@ -151,12 +186,12 @@ func readPlayerReplay(ctx context.Context, rd *dao.RedisDao, token string, q rep
 	}
 	defer conn.Close()
 	call := metadata.AppendToOutgoingContext(ctx, "x-gogame-storage-token", token)
-	resp, err := services.NewGogameStorageServiceClient(conn).Call(call, &services.GogameStorageRequest{Operation: "userCenter", Payload: string(payload)})
+	resp, err := services.NewGogameStorageServiceClient(conn).Call(call, &services.GogameStorageRequest{Operation: operation, Payload: string(payload)})
 	if err != nil {
 		return nil, err
 	}
-	result := playerReplay([]byte(resp.Payload), q)
-	if result != nil {
+	result := replaySnapshot([]byte(resp.Payload), q, adminHash != "")
+	if result != nil && result["partial"] != true {
 		if data, err := json.Marshal(result); err == nil {
 			rd.Client.Set(ctx, cacheKey, data, 180*time.Second)
 		}
@@ -164,8 +199,8 @@ func readPlayerReplay(ctx context.Context, rd *dao.RedisDao, token string, q rep
 	return result, nil
 }
 
-// Return only display fields from the viewer-scoped data-center response.
-func playerReplay(raw []byte, expected replayQuery) gin.H {
+// Only the internal admin operation can provide all hands.
+func replaySnapshot(raw []byte, expected replayQuery, fullTable bool) gin.H {
 	var page struct {
 		Records []struct {
 			replayQuery
@@ -194,7 +229,11 @@ func playerReplay(raw []byte, expected replayQuery) gin.H {
 		own := p["uid"] == float64(expected.UserID)
 		found = found || own
 		clean := displayFields(p, "uid", "userName", "name", "pos", "posName", "banker", "score", "isWin", "xiaZhuData", "insuranceBet", "insuranceProfit", "insuranceAmount", "totalInsuranceAmount", "winInsuranceScore", "raiseMultiple", "grabBankerPoint", "multipleAnte", "totalWater", "totalFan", "showCards", "commonPoker")
-		if !own && (expected.RoomType == 19 || expected.RoomType == 25) {
+		if fullTable {
+			clean["isBot"] = p["isBot"] == true
+			clean["folded"] = p["folded"] == true
+		}
+		if !fullTable && !own && (expected.RoomType == 19 || expected.RoomType == 25) {
 			clean["handPais"] = p["showCards"]
 			count := 2
 			if expected.RoomType == 25 {
@@ -222,6 +261,10 @@ func playerReplay(raw []byte, expected replayQuery) gin.H {
 	}
 	detail := displayFields(record.Detail, "pot", "totalInsurance", "commonCards", "bankerPos", "winUid", "dianPaoUid", "dealerResults")
 	detail["firstGameList"] = visible
+	if fullTable {
+		detail["adminTable"] = true
+		detail["partial"] = record.Detail["partial"] == true
+	}
 	detail["room"] = displayFields(record.Room, "smallBlind", "bigBlind", "ante", "initialBet")
 	replay, _ := record.Detail["replay"].(map[string]any)
 	// The native blackjack dealer is represented by seat zero in the saved snapshot.

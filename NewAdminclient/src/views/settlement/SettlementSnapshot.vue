@@ -32,6 +32,8 @@
       <strong>{{ view.hundred ? '本人下注明细' : '结算牌面' }}</strong>
       <span v-if="view.hundred">仅展示本注单的投注区域</span>
       <span v-else-if="loading"><i class="el-icon-loading" /> 正在读取桌面记录</span>
+      <span v-else-if="view.partial">共享记录缺失 · 仅展示已核对的 {{ view.seats.length }} 条结算记录</span>
+      <span v-else-if="view.adminTable">全桌结算 · {{ view.seats.length }} 个席位</span>
       <span v-else-if="extra">按注单玩家视角展示</span>
       <span v-else>{{ reason || '缺少桌面记录' }}，仅展示本人结算
         <button v-if="retry" type="button" @click="load">重试</button>
@@ -43,7 +45,7 @@
         <tbody>
           <tr v-for="(p, i) in view.seats" :key="i" :class="{ mine: p.own }">
             <td>
-              <div class="name">{{ p.name }} <em v-if="p.own">本人</em></div>
+              <div class="name">{{ p.name }} <em v-if="p.own">注单玩家</em><em v-else-if="p.bot" class="bot">机器人</em></div>
               <small>{{ p.role }}{{ p.role && p.uid ? " · " : "" }}{{ p.uid || "" }}</small>
             </td>
             <td>
@@ -52,7 +54,9 @@
                 <small v-if="hand[0]">{{ hand[0] }}</small>
                 <card-strip :cards="hand[1]" :type="view.type" />
               </div>
-              <div v-if="p.rank" class="rank">{{ p.rank }}</div>
+              <div v-if="p.rank || p.folded" class="rank">
+                {{ p.rank }} <span v-if="p.folded" class="muted">弃牌</span>
+              </div>
               <div v-if="p.premium || p.profit" class="insurance">
                 投保 {{ money(p.premium) }}　保险盈亏 <b :class="tone(p.profit)">{{ signed(p.profit) }}</b>
               </div>
@@ -73,7 +77,10 @@
       </table>
       <div v-else class="empty">这笔注单没有记录分区下注金额</div>
     </div>
-    <footer v-if="[19,25].includes(view.type)">牌背表示未公开的手牌。</footer>
+    <footer v-if="view.adminTable && view.type === 19">
+      牌型按已发公共牌展示，弃牌玩家不参与比牌。有效下注含保费，盈亏已计入保险。
+    </footer>
+    <footer v-else-if="!view.adminTable && [19,25].includes(view.type)">牌背表示未公开的手牌。</footer>
   </div>
 </template>
 
@@ -176,6 +183,7 @@ th { font-size:12px; color:#64748b; background:#f7f9fc; }
 td { border-top:1px solid #e7edf4; }
 th:first-child,td:first-child,.players th:nth-last-child(3),.players td:nth-last-child(3) { text-align:left; }
 .mine { background:#f3f8ff; }
+.bot { background:#eef1f5; color:#53637a; }
 .name { max-width:180px; white-space:normal; overflow-wrap:anywhere; margin-bottom:6px; font-weight:600; }
 .hand { gap:6px; }
 .hand+.hand,.insurance,.rank { margin-top:6px; }

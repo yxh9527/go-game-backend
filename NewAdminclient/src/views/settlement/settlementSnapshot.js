@@ -1,3 +1,4 @@
+import { settledHandType } from "./settledHandType.js";
 import { formatPlayedTime, parseMaybeJson, settlementRoundNumber } from "./settlementHelpers";
 
 const games = {
@@ -63,7 +64,7 @@ function rank(type, p) {
   return "";
 }
 
-function seatHands(type, p, own) {
+function seatHands(type, p, canReadHand) {
   if (type === 27 && array(p.frontCards).length)
     return [["头道", p.frontCards], ["中道", p.middleCards], ["尾道", p.backCards]];
   if (type === 31 && array(p.handResults).length)
@@ -78,22 +79,27 @@ function seatHands(type, p, own) {
   ];
   if ([19, 25].includes(type)) {
     const count = type === 19 ? 2 : 3;
-    // handPais may be a best-five result. Never use it for an opponent's holes.
-    const visible = own && array(p.handPais).length === count ? p.handPais : array(p.showCards);
+    // The player route supplies only public cards for opponents.
+    const visible = canReadHand && array(p.handPais).length === count ? p.handPais : array(p.showCards);
     return [["", Array.from({ length: count }, (_, i) => visible[i] ?? -1)]];
   }
   return [["", firstList(p.cardList, p.handPais, p.showCards, p.handCards)]];
 }
 
-function seat(type, player, row, report) {
+function seat(type, player, row, report, board, adminTable) {
   const p = object(player), own = String(p.uid) === String(row.userId);
   const role = p.banker ? "庄家" : (type === 19 && positions[p.posName]) ||
     (Number.isInteger(p.pos) && p.pos >= 0 ? (p.pos + 1) + " 号位" : "");
+  const hands = seatHands(type, p, own || adminTable).filter(([, cards]) => array(cards).length);
+  let handRank = rank(type, p);
+  if (adminTable && !handRank && hands.length && [19, 25].includes(type)) {
+    const code = settledHandType(type, hands[0][1], board);
+    if (code) handRank = rank(type, { cardTypeId: code });
+  }
   return {
-    uid: p.uid, own, role, name: p.userName || p.name || (p.userInfo || {}).name ||
+    uid: p.uid, own, role, bot: adminTable && p.isBot, folded: adminTable && p.folded, name: p.userName || p.name || (p.userInfo || {}).name ||
       (own && (row.nickName || row.account)) || (p.uid === 0 ? "庄家" : "玩家 " + p.uid),
-    hands: seatHands(type, p, own).filter(([, cards]) => array(cards).length),
-    rank: rank(type, p),
+    hands, rank: handRank,
     bet: own ? numeric(row.bet) ?? chips(report.effectiveBet ?? p.xiaZhuData) : chips(p.xiaZhuData),
     net: own ? netOf(row) ?? chips(report.net ?? p.score) : chips(p.score),
     premium: chips(p.insuranceBet ?? p.insuranceAmount ?? p.totalInsuranceAmount),
@@ -119,10 +125,11 @@ export function settlementSnapshot(row, extra = null) {
   const personal = object(local.personalPlayer || array(local.firstGameList).find(p => p && String(p.uid) === String(row.userId)));
   const player = { ...result, ...personal, uid: row.userId };
   const scoped = array(extra && extra.firstGameList).filter(p => p && p.uid != null);
+  const adminTable = !!extra && extra.adminTable === true && scoped.length > 0;
+  const board = firstList(detail.commonCards, player.commonPoker, ...scoped.map(p => p.commonPoker));
   const seats = hundred ? [] : (scoped.length ? scoped : [player])
-    .map(p => seat(type, p, row, report))
+    .map(p => seat(type, p, row, report, board, adminTable))
     .sort((a,b) => Number(b.own) - Number(a.own));
-  const board = firstList(detail.commonCards, player.commonPoker, ...scoped.map(p => p && p.commonPoker));
   const table = [];
   if (type === 19 && board.length) table.push({ label:"公共牌", cards:board });
   if (type === 31 && !scoped.some(p => p.uid === 0)) {
@@ -173,14 +180,14 @@ export function settlementSnapshot(row, extra = null) {
     }
     amount("底池",detail.pot ?? object(detail.replay).pot);
     const paid = seats.reduce((sum, p) => sum + (p.premium || 0), 0);
-    if (type === 19 && detail.totalInsurance == null && scoped.length && paid > 0)
+    if (type === 19 && detail.totalInsurance == null && scoped.length && !extra.partial && paid > 0)
       add("全桌保费", paid.toFixed(2));
     else amount("全桌保费",detail.totalInsurance);
     amount("可投保额度",detail.insurePot);
   }
   return {
     title: /[\u4e00-\u9fff]/.test(row.gameName || "") ? row.gameName : games[type],
-    type, hundred, room:report.roomId, inning:report.inning, round:settlementRoundNumber(row),
+    type, hundred, adminTable, partial: adminTable && !!extra.partial, room:report.roomId, inning:report.inning, round:settlementRoundNumber(row),
     time:formatPlayedTime(report.endedAt || row.playedDate), player:row.nickName || row.account || report.name,
     userId:row.userId, currency:row.currency || report.currency,
     bet:numeric(row.bet) ?? chips(report.effectiveBet), payout:numeric(row.win),

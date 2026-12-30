@@ -193,3 +193,45 @@ func TestOriginalCashHistoryCountsBeyondESOffsetWindowWithoutTruncatingTotals(t 
 		t.Fatal("large financial history lost totals or paging", calls, out)
 	}
 }
+
+func TestHandListUsesSettlementNumberAfterSharedRoomJoin(t *testing.T) {
+	const instance = "0ee4a8fd-2098-4c56-8612-7f6da6a994e6"
+	const ended int64 = 1798600978318
+	const number = "700000123"
+	room := roomHistoryFixture()
+	room.Inning, room.InningID, room.RoomInstanceID = 1, instance+":1", instance
+	room.ID, room.CreatedAt, room.EndedAt = room.InningID, ended-60000, ended
+	room.RoundID = ""
+	room.DetailsByUser["42"] = json.RawMessage(`{"currInning":1,"publicRoundId":"7000001","replay":{"pot":1278}}`)
+	raw, _ := json.Marshal(map[string]any{"userCenter": map[string]any{
+		"id": "1:holdem:" + room.InningID + ":42", "gameId": "holdem", "roomId": 700000, "roomType": 19,
+		"roomInstanceId": instance, "inning": 1, "inningId": room.InningID, "endedAt": ended,
+		"detail": map[string]any{"currInning": 1, "gameRoomId": 700000},
+	}})
+	order := entity.CacheRecordsReq{UserId: 42, AgentId: 7, Currency: "CNY", GameId: 91019, Complete: true,
+		RoundID: number, FinancialRoundID: "gg-original", PlayedDate: ended + 6, Bet: 6.39, Win: 0, Log: string(raw)}
+	dd, es, q := centerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var source any = order
+		if strings.Contains(r.URL.Path, "gogame_room_records") {
+			source = room
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": []any{map[string]any{"_source": source}}}})
+	})
+	q.StartTime, q.EndTime, q.RoomID, q.RoomInstanceID = ended-1000, ended+1000, 700000, instance
+	for _, kind := range []string{"hands", "round"} {
+		q.Kind = kind
+		result, err := dd.UserCenter(context.Background(), es, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := result.(map[string]any)["records"].([]UserCenterRecord)
+		if len(rows) != 1 || rows[0].PublicRoundID != number || rows[0].Inning != 1 || rows[0].FinancialRoundID != "gg-original" {
+			t.Fatal(rows)
+		}
+		var detail map[string]any
+		if json.Unmarshal(rows[0].Detail, &detail) != nil || detail["publicRoundId"] != number || detail["currInning"] != float64(1) || detail["replay"] == nil {
+			t.Fatal(string(rows[0].Detail))
+		}
+	}
+}

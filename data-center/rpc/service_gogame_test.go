@@ -93,6 +93,17 @@ func TestGogameRPCRequiresConfiguredServiceCredential(t *testing.T) {
 	}
 }
 
+func TestAdministrativeSnapshotRequiresServiceAuthorization(t *testing.T) {
+	client, _ := gogameRPCFixture(t)
+	req := &services.GogameStorageRequest{Operation: "adminSettlementSnapshot", Payload: "{}"}
+	if _, err := client.Call(context.Background(), req); status.Code(err) != codes.PermissionDenied {
+		t.Fatal(err)
+	}
+	if _, err := client.Call(gogameRPCContext(), req); status.Code(err) != codes.Unavailable {
+		t.Fatal(err)
+	}
+}
+
 func TestGogameRPCConfirmsCommitOnlyAfterRepositorySuccess(t *testing.T) {
 	client, repo := gogameRPCFixture(t)
 	stream, err := client.MatchTransaction(gogameRPCContext())
