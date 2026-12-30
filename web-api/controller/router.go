@@ -88,10 +88,6 @@ func NewRouter(matchAdminToken ...string) *gin.Engine {
 	if len(matchAdminToken) > 0 {
 		adminToken = matchAdminToken[0]
 	}
-	return NewRouterWithReplay(adminToken, "")
-}
-
-func NewRouterWithReplay(adminToken, storageToken string) *gin.Engine {
 	engine := gin.New()
 	engine.Use(ginzap.RecoveryWithZap(zap.L(), true))
 	g := engine
@@ -198,8 +194,8 @@ func NewRouterWithReplay(adminToken, storageToken string) *gin.Engine {
 	Register(g, "post", "/api/auth/v2/game/getControlCoefficientData", v2.GetControlCoefficientData, []ACCOUNT_TYPE{M})
 	Register(g, "post", "/api/auth/v2/game/saveControlCoefficientData", v2.SaveControlCoefficientData, []ACCOUNT_TYPE{M})
 	Register(g, "post", "/api/auth/v2/game/syncAllPool", v2.SyncAllPool, []ACCOUNT_TYPE{M})
-	Register(g, "get", "/api/auth/v2/settlement/replay", settlementReplay(storageToken, false), []ACCOUNT_TYPE{M, A})
-	Register(g, "get", "/api/agent/v2/settlement/replay", settlementReplay(storageToken, true), []ACCOUNT_TYPE{S})
+	Register(g, "get", "/api/auth/v2/settlement/replay", settlementReplay(false), []ACCOUNT_TYPE{M, A})
+	Register(g, "get", "/api/agent/v2/settlement/replay", settlementReplay(true), []ACCOUNT_TYPE{S})
 	registerMatchManagement(engine, adminToken)
 	return engine
 }

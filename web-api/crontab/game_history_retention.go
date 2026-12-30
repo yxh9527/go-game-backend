@@ -25,7 +25,13 @@ type historyExpiry struct {
 	query elastic.Query
 }
 
-func gameHistoryExpirationTargets(cutoff time.Time) []historyExpiry {
+// Retired indexes keep a full 30 days. The existing six targets retain
+// their one-day cleanup margin.
+const legacyHistoryRetention = 30 * 24 * time.Hour
+
+func gameHistoryExpirationTargets(now time.Time) []historyExpiry {
+	cutoff := gameHistoryCutoff(now)
+	legacyCutoff := now.UTC().Add(-legacyHistoryRetention)
 	sec, ms := cutoff.Unix(), cutoff.UnixMilli()
 	expired := func(field string, until int64) *elastic.RangeQuery {
 		return elastic.NewRangeQuery(field).Gt(0).Lt(until)
@@ -50,6 +56,7 @@ func gameHistoryExpirationTargets(cutoff time.Time) []historyExpiry {
 		{esindex.PoolRecordLog(), elastic.NewBoolQuery().Should(expiredOrMissing("ts", sec), missing("ts").Filter(legacy("createTime", "beginTime"))).MinimumNumberShouldMatch(1)},
 		{esindex.GogameRoomRecords(), expiredOrMissing("endedAt", ms)},
 		{esindex.Name("gogame_replays"), expiredOrMissing("endedAt", ms)},
+		{esindex.Name("gogame_records"), expired("endedAt", legacyCutoff.UnixMilli())},
 	}
 }
 
@@ -84,7 +91,8 @@ func clearSettlementData() {
 	if !locked {
 		return
 	}
-	cutoff := gameHistoryCutoff(time.Now())
+	now := time.Now()
+	cutoff := gameHistoryCutoff(now)
 	mysqlCtx, stop := context.WithTimeout(ctx, 45*time.Second)
 	count, err := clearExpiredFairProofs(mysqlCtx, dao.Mysql().Manager, cutoff.UnixMilli())
 	stop()
@@ -93,7 +101,7 @@ func clearSettlementData() {
 	} else if count > 0 {
 		zap.L().Info("expired fair proofs deleted", zap.Int64("deleted", count))
 	}
-	for _, target := range gameHistoryExpirationTargets(cutoff) {
+	for _, target := range gameHistoryExpirationTargets(now) {
 		work, done := context.WithTimeout(ctx, 55*time.Second)
 		result, err := dao.Es().DeleteByQuery(target.index).Query(target.query).IgnoreUnavailable(true).
 			ScrollSize(500).MaxDocs(6000).RequestsPerSecond(200).Conflicts("proceed").WaitForCompletion(true).Do(work)

@@ -37,7 +37,16 @@ func (es *ESDao) AdminSettlementSnapshot(ctx context.Context, q AdminSnapshotQue
 		order.Hash != q.Hash || !order.Complete || order.UserId != q.UserID || order.AgentId != q.AgentID {
 		return nil, status.Error(codes.NotFound, "settlement unavailable")
 	}
-	ref, err := settlementHistoryRecord(&order)
+	return es.SettlementSnapshotForOrder(ctx, &order, true)
+}
+
+// SettlementSnapshotForOrder uses the caller's existing ES client. The caller
+// must first authorize the stored order and select the view from server-side roles.
+func (es *ESDao) SettlementSnapshotForOrder(ctx context.Context, order *entity.CacheRecordsReq, fullTable bool) (any, error) {
+	if order == nil || !order.Complete || order.UserId == 0 || order.AgentId == 0 || !snapshotHash.MatchString(order.Hash) {
+		return nil, status.Error(codes.InvalidArgument, "invalid settlement identity")
+	}
+	ref, err := settlementHistoryRecord(order)
 	if err != nil {
 		return nil, err
 	}
@@ -45,13 +54,16 @@ func (es *ESDao) AdminSettlementSnapshot(ctx context.Context, q AdminSnapshotQue
 		ref.InningID != fmt.Sprintf("%s:%d", ref.RoomInstanceID, ref.Inning) {
 		return nil, nil
 	}
-	key := roomHistoryDocumentID(RoomHandHistoryRecord{AgentID: q.AgentID, InningID: ref.InningID})
+	key := roomHistoryDocumentID(RoomHandHistoryRecord{AgentID: ref.AgentID, InningID: ref.InningID})
 	hand, err := es.es.Get().Index(roomHistoryIndex()).Id(key).Do(ctx)
 	if err != nil && !elastic.IsNotFound(err) {
 		return nil, err
 	}
 	if hand == nil || !hand.Found {
-		return es.snapshotFromOrders(ctx, ref, &order)
+		if !fullTable {
+			return nil, nil
+		}
+		return es.snapshotFromOrders(ctx, ref, order)
 	}
 	var room RoomHandHistoryRecord
 	if hand.Id != key || json.Unmarshal(hand.Source, &room) != nil ||
@@ -60,11 +72,19 @@ func (es *ESDao) AdminSettlementSnapshot(ctx context.Context, q AdminSnapshotQue
 		room.ID != ref.InningID || room.InningID != ref.InningID || room.Inning != ref.Inning || room.EndedAt != ref.EndedAt {
 		return nil, status.Error(codes.FailedPrecondition, "settlement hand mismatch")
 	}
+	if !fullTable {
+		players, detail, err := roomHistoryDetailForViewer(room, ref.UserID)
+		if err != nil {
+			return nil, err
+		}
+		ref.Players, ref.Detail, ref.Room = players, detail, room.Room
+		return map[string]any{"records": []*UserCenterRecord{ref}}, nil
+	}
 	var seats []map[string]any
 	if err := json.Unmarshal(room.Players, &seats); err != nil {
 		return nil, err
 	}
-	detail := room.DetailsByUser[strconv.FormatUint(uint64(q.UserID), 10)]
+	detail := room.DetailsByUser[strconv.FormatUint(uint64(ref.UserID), 10)]
 	return adminSnapshot(ref, room.Room, detail, seats, false)
 }
 

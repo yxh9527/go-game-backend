@@ -83,16 +83,7 @@ func run(cmd *cobra.Command, args []string) {
 	common.NewUrlPloy()
 	crontab.NewCrontab()
 
-	var replayConfig struct {
-		StorageToken string `yaml:"gogame_storage_token"`
-	}
-	if err := yaml.Unmarshal(yamlFile, &replayConfig); err != nil {
-		zap.L().Fatal("invalid replay settings", zap.Error(err))
-	}
-	if token := os.Getenv("GOGAME_STORAGE_TOKEN"); token != "" {
-		replayConfig.StorageToken = token
-	}
-	r := controller.NewRouterWithReplay(rc.MatchAdminToken, replayConfig.StorageToken)
+	r := controller.NewRouter(rc.MatchAdminToken)
 	zap.L().Info("server started")
 	if err := r.Run(fmt.Sprintf(":%d", rc.ServerPort)); err != nil {
 		zap.L().Fatal("failed to start HTTP server", zap.Error(err))

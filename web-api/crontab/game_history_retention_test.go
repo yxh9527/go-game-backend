@@ -16,16 +16,17 @@ func TestGameHistoryCutoffKeepsOneDayMarginWithinThirtyDays(t *testing.T) {
 }
 
 func TestGameHistoryTargetsUseCorrectTimestampFields(t *testing.T) {
-	cutoff := time.Unix(1800000000, 0)
+	now := time.Unix(1800000000, 0).Add(29 * 24 * time.Hour)
 	want := map[string][]string{
 		esindex.Settlement():           {`"playedDate"`, `"to":1800000000000`},
 		esindex.FlowingWater():         {`"createTime"`, `"to":1800000000`},
 		esindex.FlowingWaterLegacy():   {`"beginTime"`, `"to":1800000000`},
 		esindex.PoolRecordLog():        {`"ts"`, `"createTime"`, `"to":1800000000`},
 		esindex.GogameRoomRecords():    {`"endedAt"`, `"to":1800000000000`},
+		esindex.Name("gogame_records"): {`"endedAt"`, `"from":0`, `"include_lower":false`, `"to":1799913600000`, `"include_upper":false`},
 		esindex.Name("gogame_replays"): {`"endedAt"`, `"to":1800000000000`},
 	}
-	for _, target := range gameHistoryExpirationTargets(cutoff) {
+	for _, target := range gameHistoryExpirationTargets(now) {
 		fields, ok := want[target.index]
 		if !ok {
 			t.Fatal(target.index)

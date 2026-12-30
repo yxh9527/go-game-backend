@@ -2,13 +2,12 @@ package controller
 
 import (
 	"app/entity"
-	"app/entity/view"
 	"app/esindex"
 	"context"
 	"crypto/sha256"
+	center "data-center/dao"
 	"encoding/json"
 	"fmt"
-	"micro_service/services"
 	"net/http"
 	"regexp"
 	"time"
@@ -17,12 +16,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/olivere/elastic/v7"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
 )
 
-var errStorageNotConfigured = fmt.Errorf("storage credential not configured")
 var settlementHash = regexp.MustCompile("^[a-f0-9]{32}$")
 var instanceUUID = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
 
@@ -41,16 +36,10 @@ type replayQuery struct {
 	AgentID  int64  `json:"agentId"`
 	Currency string `json:"currency"`
 }
-type replayRead func(context.Context, replayQuery, int64) (gin.H, error)
 
-func settlementReplay(token string, agentRoute bool) gin.HandlerFunc {
+func settlementReplay(agentRoute bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		serveReplay(c, dao.Es(), agentRoute, func(ctx context.Context, q replayQuery, played int64) (gin.H, error) {
-			if canReadTableSnapshot(c, agentRoute) {
-				return readSettlementSnapshot(ctx, dao.RedisIns(), token, q, played, c.Query("hash"))
-			}
-			return readPlayerReplay(ctx, dao.RedisIns(), token, q, played)
-		})
+		serveReplay(c, dao.Es(), dao.RedisIns(), agentRoute)
 	}
 }
 
@@ -62,7 +51,7 @@ func canReadTableSnapshot(c *gin.Context, agentRoute bool) bool {
 
 // Resolve the identity from a server-side settlement. A browser may only
 // select a document it can already see, never supply the viewer or room.
-func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read replayRead) {
+func serveReplay(c *gin.Context, es *elastic.Client, rd *dao.RedisDao, agentRoute bool) {
 	c.Header("Cache-Control", "no-store")
 	reply := func(code int, msg string, data any) {
 		c.JSON(http.StatusOK, entity.Response{Code: code, Msg: msg, Data: data})
@@ -87,9 +76,9 @@ func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read repla
 		reply(503, "读取注单失败", nil)
 		return
 	}
-	var row view.Settlement
+	var row entity.CacheRecordsReq
 	if doc == nil || !doc.Found || doc.Id != hash || json.Unmarshal(doc.Source, &row) != nil || row.Hash != hash || row.UserId <= 0 || row.AgentId <= 0 ||
-		(agent > 0 && row.AgentId != agent) || (agentRoute && row.IsTourist > 0) {
+		(agent > 0 && int64(row.AgentId) != agent) || (agentRoute && row.IsTourist > 0) {
 		reply(404, "未找到该注单", nil)
 		return
 	}
@@ -103,11 +92,11 @@ func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read repla
 		return
 	}
 	ref := log.Center
-	if ref == nil && log.Legacy != nil && log.Legacy.UserID == row.UserId && log.Legacy.AgentID == row.AgentId && log.Legacy.Currency == row.CurrencyType {
+	if ref == nil && log.Legacy != nil && log.Legacy.UserID == int64(row.UserId) && log.Legacy.AgentID == int64(row.AgentId) && log.Legacy.Currency == row.Currency {
 		ref = &log.Legacy.replayRef
 	}
 	if ref == nil || ref.RoomID <= 0 || ref.Inning <= 0 || !instanceUUID.MatchString(ref.RoomInstanceID) ||
-		ref.InningID != fmt.Sprintf("%s:%d", ref.RoomInstanceID, ref.Inning) || ref.EndedAt <= 0 || row.BeginTime <= 0 {
+		ref.InningID != fmt.Sprintf("%s:%d", ref.RoomInstanceID, ref.Inning) || ref.EndedAt <= 0 || row.PlayedDate <= 0 {
 		personal("历史注单缺少完整的房间实例信息")
 		return
 	}
@@ -117,14 +106,11 @@ func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read repla
 		personal("该玩法使用注单内的结算记录")
 		return
 	}
-	q := replayQuery{replayRef: *ref, UserID: row.UserId, AgentID: row.AgentId, Currency: row.CurrencyType}
-	result, err := read(ctx, q, row.BeginTime)
+	q := replayQuery{replayRef: *ref, UserID: int64(row.UserId), AgentID: int64(row.AgentId), Currency: row.Currency}
+	fullTable := canReadTableSnapshot(c, agentRoute)
+	result, err := readSettlementSnapshot(ctx, es, rd, &row, q, fullTable)
 	if err != nil {
-		if err == errStorageNotConfigured {
-			personal("管理服务尚未配置 data-center 存储凭证")
-		} else {
-			personal("桌面快照暂不可用")
-		}
+		personal("桌面快照暂不可用")
 		return
 	}
 	if result == nil {
@@ -134,64 +120,32 @@ func serveReplay(c *gin.Context, es *elastic.Client, agentRoute bool, read repla
 	reply(200, "成功", gin.H{"scope": "table", "hash": hash, "detail": result})
 }
 
-func readPlayerReplay(ctx context.Context, rd *dao.RedisDao, token string, q replayQuery, played int64) (gin.H, error) {
-	return readSettlementSnapshot(ctx, rd, token, q, played, "")
-}
-
-func readSettlementSnapshot(ctx context.Context, rd *dao.RedisDao, token string, q replayQuery, played int64, adminHash string) (gin.H, error) {
-	if token == "" {
-		return nil, errStorageNotConfigured
-	}
-	if rd == nil || rd.Client == nil {
-		return nil, fmt.Errorf("replay service unavailable")
-	}
-	// Include both timestamps since accounting and room snapshots can straddle a second.
-	start, end := min(q.EndedAt, played), max(q.EndedAt, played)
-	if end-start > 30*86400000 {
-		return nil, fmt.Errorf("invalid settlement window")
-	}
-	payload, err := json.Marshal(gin.H{"kind": "round", "userId": q.UserID, "agentId": q.AgentID, "currency": q.Currency,
-		"roomId": q.RoomID, "roomType": q.RoomType, "roomInstanceId": q.RoomInstanceID, "inning": q.Inning,
-		"startTime": start, "endTime": end, "page": 1, "size": 2})
-	if err != nil {
-		return nil, err
-	}
-	operation := "userCenter"
-	if adminHash != "" {
-		operation = "adminSettlementSnapshot"
-		payload, err = json.Marshal(gin.H{"hash": adminHash, "agentId": q.AgentID, "userId": q.UserID})
-		if err != nil {
-			return nil, err
-		}
-	}
-	// Never serve full table cards to the player-scoped route or a reused hash.
+// The order has already been read and authorized. Reuse the management ES
+// client in the data-center reader without a second HTTP or gRPC request.
+func readSettlementSnapshot(ctx context.Context, es *elastic.Client, rd *dao.RedisDao, order *entity.CacheRecordsReq, q replayQuery, fullTable bool) (gin.H, error) {
 	identity, err := json.Marshal(q)
 	if err != nil {
 		return nil, err
 	}
-	cacheKey := fmt.Sprintf("admin:replay:v2:%s:%x", operation, sha256.Sum256(append(payload, identity...)))
-	if raw, err := rd.Client.Get(ctx, cacheKey).Result(); err == nil {
-		var cached gin.H
-		if json.Unmarshal([]byte(raw), &cached) == nil && cached != nil {
-			return cached, nil
+	cacheKey := fmt.Sprintf("admin:replay:v3:%t:%s:%x", fullTable, order.Hash, sha256.Sum256(identity))
+	if rd != nil && rd.Client != nil {
+		if raw, err := rd.Client.Get(ctx, cacheKey).Result(); err == nil {
+			var cached gin.H
+			if json.Unmarshal([]byte(raw), &cached) == nil && cached != nil && (cached["adminTable"] == true) == fullTable {
+				return cached, nil
+			}
 		}
 	}
-	target, err := discoverServiceAddress(ctx, rd.Client, esindex.ServiceName("datacenter"))
+	page, err := center.NewESDao(es).SettlementSnapshotForOrder(ctx, order, fullTable)
+	if err != nil || page == nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(page)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := grpc.NewClient("passthrough:///"+target, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	call := metadata.AppendToOutgoingContext(ctx, "x-gogame-storage-token", token)
-	resp, err := services.NewGogameStorageServiceClient(conn).Call(call, &services.GogameStorageRequest{Operation: operation, Payload: string(payload)})
-	if err != nil {
-		return nil, err
-	}
-	result := replaySnapshot([]byte(resp.Payload), q, adminHash != "")
-	if result != nil && result["partial"] != true {
+	result := replaySnapshot(raw, q, fullTable)
+	if rd != nil && rd.Client != nil && result != nil && result["partial"] != true {
 		if data, err := json.Marshal(result); err == nil {
 			rd.Client.Set(ctx, cacheKey, data, 180*time.Second)
 		}
@@ -199,7 +153,7 @@ func readSettlementSnapshot(ctx context.Context, rd *dao.RedisDao, token string,
 	return result, nil
 }
 
-// Only the internal admin operation can provide all hands.
+// Apply the final field whitelist for the authorized view before returning or caching.
 func replaySnapshot(raw []byte, expected replayQuery, fullTable bool) gin.H {
 	var page struct {
 		Records []struct {

@@ -1,13 +1,11 @@
 package controller
 
 import (
-	"app/entity/view"
+	"app/entity"
 	"app/esindex"
-	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"micro_service/services"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,79 +19,51 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/olivere/elastic/v7"
 	"github.com/redis/go-redis/v9"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 )
 
-type testReplayServer struct {
-	services.UnimplementedGogameStorageServiceServer
-	t          *testing.T
-	ref        replayQuery
-	calls      atomic.Int32
-	adminCalls atomic.Int32
-}
-
-func (s *testReplayServer) Call(ctx context.Context, req *services.GogameStorageRequest) (*services.GogameStorageResponse, error) {
-	reply := s.ref
-	admin := req.Operation == "adminSettlementSnapshot"
-	if !admin && s.calls.Add(1) > 1 {
-		reply.RoomInstanceID = "42e215ef-0b78-4a36-9cdf-0f23b1427c87"
-		reply.InningID = reply.RoomInstanceID + ":2"
-	}
-	var q map[string]any
-	if admin {
-		s.adminCalls.Add(1)
-		if json.Unmarshal([]byte(req.Payload), &q) != nil || q["hash"] != strings.Repeat("a", 32) || q["agentId"] != float64(7) || q["userId"] != float64(42) || len(q) != 3 {
-			s.t.Error("admin query must bind to the original settlement")
-		}
-	} else if req.Operation != "userCenter" || json.Unmarshal([]byte(req.Payload), &q) != nil || q["kind"] != "round" ||
-		q["roomInstanceId"] != s.ref.RoomInstanceID || q["userId"] != float64(42) || q["agentId"] != float64(7) ||
-		q["inning"] != float64(2) || q["roomId"] != float64(700000) || q["currency"] != "CNY" ||
-		q["startTime"] != float64(s.ref.EndedAt) || q["endTime"] != float64(s.ref.EndedAt+300) {
-		s.t.Error("incorrect player or hand query")
-	}
-	if len(metadata.ValueFromIncomingContext(ctx, "x-gogame-storage-token")) != 1 {
-		s.t.Error("missing service metadata")
-	}
-	raw, _ := json.Marshal(map[string]any{"records": []any{struct {
-		replayQuery
-		Detail gin.H `json:"detail"`
-	}{reply, gin.H{
-		"firstGameList": []gin.H{
-			{"uid": 42, "handPais": []int{0, 25}, "score": 100, "xiaZhuData": 50},
-			{"uid": 43, "handPais": []int{28, 29}, "hole": []int{28, 29}, "showCards": []int{-1, -1}, "wallet": 89599, "cardTypeId": 10, "score": -100},
-		},
-		"replay": gin.H{"pot": 150, "roundEvents": []string{"private"}},
-	}}}})
-	return &services.GogameStorageResponse{Phase: "result", Payload: string(raw)}, nil
-}
-
+// Use the actual data-center projection against two ES documents. There is
+// no RPC server, service registration, or storage credential in this test.
 func TestSettlementReplayScopedSnapshot(t *testing.T) {
 	const id = "42e215ef-0b78-4a36-9cdf-0f23b1427c86"
 	const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	ref := replayRef{19, 700000, id, 2, id + ":2", 1798510453987, "holdem"}
-	server := &testReplayServer{t: t, ref: replayQuery{ref, 42, 7, "CNY"}}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := grpc.NewServer()
-	services.RegisterGogameStorageServiceServer(svc, server)
-	go svc.Serve(listener)
-	defer svc.Stop()
-	mr := miniredis.RunT(t)
-	rd := &dao.RedisDao{Client: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
-	defer rd.Client.Close()
-	if err = mr.Set("/grpc/registry/go-datacenter/go-datacenter-1", fmt.Sprintf(`{"name":"go-datacenter","addr":"127.0.0.1","port":%d}`, listener.Addr().(*net.TCPAddr).Port)); err != nil {
-		t.Fatal(err)
-	}
+	const ended int64 = 1798603478000
+	ref := gin.H{"id": "7:holdem:" + id + ":3:12", "gameId": "holdem", "roomId": 700000, "roomType": 19,
+		"roomInstanceId": id, "inningId": id + ":3", "inning": 3, "endedAt": ended, "net": -20, "effectiveBet": 20}
 	log, _ := json.Marshal(gin.H{"userCenter": ref})
-	row := view.Settlement{AgentId: 7, UserId: 42, CurrencyType: "CNY", Hash: hash, BeginTime: ref.EndedAt + 300, Complete: true, Log: string(log)}
+	row := entity.CacheRecordsReq{AgentId: 7, UserId: 12, GameId: 91019, Currency: "CNY", Hash: hash, PlayedDate: ended + 6,
+		RoundID: "700000126", FinancialRoundID: "gg-original", Complete: true, Bet: 0.20, Log: string(log)}
+	roomKey := fmt.Sprintf("%x", sha256.Sum256([]byte("7:"+id+":3")))
+	var reads atomic.Int32
+	var mismatch atomic.Bool
+	var incomplete atomic.Bool
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/"+esindex.Settlement()+"/_doc/"+hash {
-			t.Errorf("unexpected path %s", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write: %s", r.Method)
 		}
-		json.NewEncoder(w).Encode(gin.H{"_id": hash, "found": true, "_source": row})
+		switch r.URL.Path {
+		case "/" + esindex.Settlement() + "/_doc/" + hash:
+			source := row
+			source.Complete = !incomplete.Load()
+			json.NewEncoder(w).Encode(gin.H{"_id": hash, "found": true, "_source": source})
+		case "/" + esindex.GogameRoomRecords() + "/_doc/" + roomKey:
+			reads.Add(1)
+			instance := id
+			if mismatch.Load() {
+				instance = "42e215ef-0b78-4a36-9cdf-0f23b1427c87"
+			}
+			room := gin.H{"id": id + ":3", "gameId": "holdem", "agentId": 7, "currency": "CNY", "roomId": 700000, "roomType": 19,
+				"roomInstanceId": instance, "inningId": id + ":3", "inning": 3, "endedAt": ended,
+				"players": []gin.H{
+					{"uid": 12, "handPais": []int{1, 18}, "score": -20, "xiaZhuData": 20},
+					{"uid": 43, "handPais": []int{28, 29}, "hole": []int{28, 29}, "showCards": []int{-1, -1}, "wallet": 89599, "cardTypeId": 10, "score": 20, "xiaZhuData": 2936},
+				},
+				"detailsByUser": gin.H{"12": gin.H{"commonCards": []int{4, 31, 24, 17, 39}, "replay": gin.H{"pot": 2956, "roundEvents": []string{"private"}}}}}
+			json.NewEncoder(w).Encode(gin.H{"_id": roomKey, "found": true, "_source": room})
+		default:
+			t.Errorf("unexpected lookup %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer backend.Close()
 	es, err := elastic.NewClient(elastic.SetURL(backend.URL), elastic.SetSniff(false), elastic.SetHealthcheck(false))
@@ -101,47 +71,55 @@ func TestSettlementReplayScopedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer es.Stop()
-	run := func(agent int64) string {
+	mr := miniredis.RunT(t)
+	rd := &dao.RedisDao{Client: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	defer rd.Client.Close()
+	run := func(role common.ACCOUNT_TYPE, agent int64, cache *dao.RedisDao) string {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Set("agentId", agent)
-		c.Request = httptest.NewRequest("GET", "/?hash="+hash+"&userId=43&agentId=7&inning=45", nil)
-		serveReplay(c, es, true, func(ctx context.Context, q replayQuery, at int64) (gin.H, error) {
-			return readPlayerReplay(ctx, rd, "fixture", q, at)
-		})
+		c.Set("accountType", int(role))
+		c.Request = httptest.NewRequest("GET", "/?hash="+hash+"&userId=43&agentId=7&inning=45&adminTable=true", nil)
+		serveReplay(c, es, cache, role == common.S)
+		if w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("cacheable response")
+		}
 		return w.Body.String()
 	}
-	if !strings.Contains(run(8), `"code":404`) || !strings.Contains(run(0), `"code":403`) {
+	if !strings.Contains(run(common.S, 8, rd), `"code":404`) || !strings.Contains(run(common.S, 0, rd), `"code":403`) {
 		t.Fatal("wrong agent allowed")
 	}
-	for i := 0; i < 2; i++ {
-		body := run(7)
-		for _, want := range []string{`"scope":"table"`, `"pot":150`, `"handPais":[0,25]`, `"handPais":[-1,-1]`} {
+	for _, role := range []common.ACCOUNT_TYPE{common.M, common.S, common.A, common.S} {
+		body := run(role, 7, rd)
+		for _, want := range []string{`"scope":"table"`, `"pot":2956`, `"commonCards":[4,31,24,17,39]`, `"handPais":[1,18]`, `"xiaZhuData":2936`, `"score":-20`} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("missing %s in %s", want, body)
 			}
 		}
-		for _, hidden := range []string{"28,29", "wallet", "roundEvents", "cardTypeId", "private"} {
+		for _, hidden := range []string{"wallet", "roundEvents", "private"} {
 			if strings.Contains(body, hidden) {
-				t.Fatal("hidden data returned", hidden)
+				t.Fatal("extraneous data returned", hidden)
 			}
 		}
-	}
-	for i := 0; i < 2; i++ {
-		snapshot, err := readSettlementSnapshot(context.Background(), rd, "fixture", server.ref, row.BeginTime, hash)
-		b, _ := json.Marshal(snapshot)
-		if err != nil || !strings.Contains(string(b), `"adminTable":true`) || !strings.Contains(string(b), `"handPais":[28,29]`) || strings.Contains(string(b), "wallet") {
-			t.Fatal("missing admin-only cards", err, string(b))
+		admin := role != common.S
+		if strings.Contains(body, "28,29") != admin || strings.Contains(body, "cardTypeId") != admin || strings.Contains(body, `"adminTable":true`) != admin {
+			t.Fatal("snapshot not scoped to role", role, body)
 		}
 	}
-	if server.adminCalls.Load() != 1 || strings.Contains(run(7), "28,29") {
-		t.Fatal("admin and agent caches must be isolated")
+	if reads.Load() != 2 {
+		t.Fatal("expected one cached lookup per view", reads.Load())
 	}
-	if server.calls.Load() != 1 {
-		t.Fatal("expected cached result")
+	if !strings.Contains(run(common.M, 0, nil), "28,29") {
+		t.Fatal("cache should be optional")
 	}
+	incomplete.Store(true)
+	if !strings.Contains(run(common.M, 0, rd), `"scope":"personal"`) {
+		t.Fatal("unfinished hand returned from cache")
+	}
+	incomplete.Store(false)
 	mr.FastForward(181 * time.Second)
-	if !strings.Contains(run(7), `"scope":"personal"`) {
+	mismatch.Store(true)
+	if !strings.Contains(run(common.M, 0, rd), `"scope":"personal"`) {
 		t.Fatal("wrong room instance returned")
 	}
 }
